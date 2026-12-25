@@ -694,3 +694,330 @@ class MaskedEMAPredictionLoss(nn.Module):
             "mask_frac": round(float(mask.float().mean().item()), 3),
         }
         return loss, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 4: Non-Contrastive Voice-Shift, BEST-RQ, and HuBERT-Iter1 CMVN-MFCC K-Means
+# ---------------------------------------------------------------------------
+
+def _sample_span_mask(
+    batch: int, frames: int, device: torch.device, mask_prob: float = 0.40, min_span: int = 2, max_span: int = 4
+) -> torch.Tensor:
+    mask = torch.zeros(batch, frames, dtype=torch.bool, device=device)
+    target_masked = max(min_span, int(round(frames * mask_prob)))
+    for b in range(batch):
+        covered = 0
+        attempts = 0
+        while covered < target_masked and attempts < 25:
+            span = int(torch.randint(min_span, max_span + 1, (1,)).item())
+            start = int(torch.randint(2, max(3, frames - span + 1), (1,)).item())
+            mask[b, start : start + span] = True
+            covered = int(mask[b].sum().item())
+            attempts += 1
+    return mask
+
+
+class VoiceShiftCosineLoss(nn.Module):
+    """Exp 4 Fix #1: Non-contrastive Voice-Shift alignment (NO InfoNCE negatives!).
+
+    In a VAE audio codec, waveform reconstruction already prevents representation collapse,
+    so dropping InfoNCE negatives removes frame-repulsion while keeping full voice invariance
+    + random RoPE prefix shift (zero clock cheat).
+    """
+
+    def __init__(self, max_offset_frames: int = 12, frame_size: int = 1920):
+        super().__init__()
+        self.max_offset_frames = max_offset_frames
+        self.frame_size = frame_size
+
+    def forward_with_metrics(
+        self,
+        mu_online: torch.Tensor,
+        wav_24k: torch.Tensor,
+        ema_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, D = mu_online.shape
+        device = wav_24k.device
+
+        with torch.no_grad():
+            wav_shift = voice_shift_batch(wav_24k)
+            deltas = torch.randint(2, self.max_offset_frames + 1, (B,), device=device)
+            padded = []
+            for b in range(B):
+                dl = int(deltas[b].item()) * self.frame_size
+                dr = (self.max_offset_frames - int(deltas[b].item())) * self.frame_size
+                pre = torch.randn(1, dl, device=device) * 1e-4
+                post = torch.randn(1, dr, device=device) * 1e-4
+                padded.append(torch.cat([pre, wav_shift[b], post], dim=-1))
+            wav_shift_pad = torch.stack(padded, dim=0)
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+                mu_shift_full, _ = ema_model.encode_posterior(wav_shift_pad)
+            mu_shift_full = mu_shift_full.float()
+            aligned = [mu_shift_full[b, int(deltas[b].item()) : int(deltas[b].item()) + T] for b in range(B)]
+            mu_target = torch.stack(aligned, dim=0)
+
+        cos = F.cosine_similarity(mu_online, mu_target, dim=-1)
+        loss = (1.0 - cos).mean()
+        metrics = {
+            "vshift_pos_cos": round(float(cos.detach().mean().item()), 4),
+        }
+        return loss, metrics
+
+
+class BestRQLoss(nn.Module):
+    """Exp 4 Fix #2: BEST-RQ (Chiu et al. 2022) masked discrete random-codebook prediction.
+
+    Teacher-free clustering:
+      - Computes 80-bin log-Mel at 50 Hz, applies per-clip CMVN (speaker/channel normalization),
+        and stacks 4 consecutive 20 ms frames -> 320-D per 80 ms frame (12.5 Hz).
+      - Projects with a frozen random matrix -> nearest neighbor in frozen random codebook (K=512).
+      - Trains Linear(32 -> 512) on BOTH masked mu (1.0x) and clean mu (0.5x) via cross-entropy.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        sample_rate: int = 24000,
+        n_mels: int = 80,
+        codebook_size: int = 512,
+        proj_dim: int = 16,
+        mask_prob: float = 0.40,
+        frame_size: int = 1920,
+        seed: int = 1337,
+    ):
+        super().__init__()
+        self.codebook_size = codebook_size
+        self.mask_prob = mask_prob
+        self.frame_size = frame_size
+        self.n_fft = 1024
+        self.hop_50hz = frame_size // 4  # 480 samples = 20 ms
+
+        self.register_buffer("window", torch.hann_window(self.n_fft), persistent=False)
+        fb = build_mel_filterbank(sample_rate, self.n_fft, n_mels, f_min=64.0, f_max=8000.0)
+        self.register_buffer("mel_fb", fb, persistent=False)
+
+        g = torch.Generator().manual_seed(seed)
+        in_dim = n_mels * 4
+        proj = torch.empty(in_dim, proj_dim)
+        nn.init.xavier_uniform_(proj, generator=g)
+        codebook = F.normalize(torch.randn(codebook_size, proj_dim, generator=g), dim=-1)
+        self.register_buffer("rand_proj", proj)
+        self.register_buffer("codebook", codebook)
+
+        self.classifier = nn.Linear(latent_dim, codebook_size)
+
+    @torch.no_grad()
+    def extract_targets(self, wav_24k: torch.Tensor, target_frames: int) -> torch.Tensor:
+        # wav_24k: [B, 1, L] -> 50 Hz log-Mel -> per-clip CMVN -> stack 4 -> 12.5 Hz [B, T, 320]
+        device = wav_24k.device
+        spec = torch.stft(
+            wav_24k.squeeze(1).float(),
+            n_fft=self.n_fft,
+            hop_length=self.hop_50hz,
+            win_length=self.n_fft,
+            window=self.window.to(device=device, dtype=torch.float32),
+            center=True,
+            return_complex=True,
+        )
+        mag = spec.abs()
+        mel = torch.einsum("bft,fm->btm", mag, self.mel_fb.to(device=device, dtype=torch.float32))
+        log_mel = torch.log(mel.clamp_min(1e-5))  # [B, T_50, 80]
+
+        # Trim/pad to exact 4 * target_frames
+        need = target_frames * 4
+        if log_mel.shape[1] >= need:
+            log_mel = log_mel[:, :need]
+        else:
+            log_mel = F.pad(log_mel, (0, 0, 0, need - log_mel.shape[1]), mode="replicate")
+
+        # Per-clip CMVN strips constant speaker/mic coloration
+        mean = log_mel.mean(dim=1, keepdim=True)
+        std = log_mel.std(dim=1, keepdim=True).clamp_min(1e-5)
+        log_mel = (log_mel - mean) / std
+
+        stacked = log_mel.reshape(wav_24k.shape[0], target_frames, -1)  # [B, T, 320]
+        proj = F.normalize(stacked @ self.rand_proj.to(device), dim=-1)  # [B, T, 16]
+        # Nearest neighbor in frozen random unit codebook = max cosine similarity
+        sims = proj @ self.codebook.to(device).T  # [B, T, K]
+        return sims.argmax(dim=-1)  # [B, T]
+
+    def forward_with_metrics(
+        self,
+        mu_clean: torch.Tensor,
+        wav_24k: torch.Tensor,
+        online_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, _ = mu_clean.shape
+        device = wav_24k.device
+        L = wav_24k.shape[-1]
+
+        targets = self.extract_targets(wav_24k, target_frames=T)  # [B, T]
+        mask = _sample_span_mask(B, T, device, mask_prob=self.mask_prob)
+        audio_mask = mask.repeat_interleave(self.frame_size, dim=1)[:, :L].unsqueeze(1)
+        wav_masked = wav_24k.masked_fill(audio_mask, 0.0)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+            mu_masked, _ = online_model.encode_posterior(wav_masked)
+        logits_masked = self.classifier(mu_masked.float())  # [B, T, K]
+        logits_clean = self.classifier(mu_clean.float())
+
+        loss_mask = F.cross_entropy(logits_masked[mask], targets[mask])
+        loss_clean = F.cross_entropy(logits_clean.reshape(-1, self.codebook_size), targets.reshape(-1))
+        total = loss_mask + 0.5 * loss_clean
+
+        with torch.no_grad():
+            acc_mask = (logits_masked[mask].argmax(dim=-1) == targets[mask]).float().mean().item()
+            acc_clean = (logits_clean.argmax(dim=-1) == targets).float().mean().item()
+            uniq_codes = int(targets.unique().numel())
+        metrics = {
+            "bestrq_loss_mask": round(float(loss_mask.item()), 4),
+            "bestrq_loss_clean": round(float(loss_clean.item()), 4),
+            "bestrq_mask_acc": round(100.0 * acc_mask, 2),
+            "bestrq_clean_acc": round(100.0 * acc_clean, 2),
+            "bestrq_batch_codes": uniq_codes,
+        }
+        return total, metrics
+
+
+class CMVNMFCCExtractor(nn.Module):
+    """Pure-PyTorch 39-D CMVN MFCC extractor at 12.5 Hz (13 MFCCs + delta + delta-delta)."""
+
+    def __init__(
+        self,
+        sample_rate: int = 24000,
+        n_mels: int = 64,
+        n_mfcc: int = 13,
+        frame_size: int = 1920,
+    ):
+        super().__init__()
+        self.n_fft = 1024
+        self.hop_50hz = frame_size // 4  # 480 samples = 20 ms
+        self.register_buffer("window", torch.hann_window(self.n_fft), persistent=False)
+        fb = build_mel_filterbank(sample_rate, self.n_fft, n_mels, f_min=64.0, f_max=8000.0)
+        self.register_buffer("mel_fb", fb, persistent=False)
+
+        # Orthonormal DCT-II matrix [n_mels, n_mfcc]
+        n = torch.arange(n_mels, dtype=torch.float32)[:, None]
+        k = torch.arange(n_mfcc, dtype=torch.float32)[None, :]
+        dct = torch.cos(math.pi * (n + 0.5) * k / n_mels) * math.sqrt(2.0 / n_mels)
+        dct[:, 0] /= math.sqrt(2.0)
+        self.register_buffer("dct", dct, persistent=False)
+
+    @staticmethod
+    def _delta(x: torch.Tensor) -> torch.Tensor:
+        # x: [B, T, C] -> central difference with replicate edges
+        x_p = F.pad(x.transpose(1, 2), (1, 1), mode="replicate").transpose(1, 2)
+        return 0.5 * (x_p[:, 2:] - x_p[:, :-2])
+
+    @torch.no_grad()
+    def forward(self, wav_24k: torch.Tensor) -> torch.Tensor:
+        # wav_24k: [B, 1, L] -> [B, T_12.5Hz, 39]
+        device = wav_24k.device
+        target_frames = wav_24k.shape[-1] // (self.hop_50hz * 4)
+        spec = torch.stft(
+            wav_24k.squeeze(1).float(),
+            n_fft=self.n_fft,
+            hop_length=self.hop_50hz,
+            win_length=self.n_fft,
+            window=self.window.to(device=device, dtype=torch.float32),
+            center=True,
+            return_complex=True,
+        )
+        mag = spec.abs()
+        mel = torch.einsum("bft,fm->btm", mag, self.mel_fb.to(device=device, dtype=torch.float32))
+        log_mel = torch.log(mel.clamp_min(1e-5))  # [B, T_50, 64]
+
+        # Average pool 50 Hz -> 12.5 Hz (non-causal 4-frame window matching 80 ms frame)
+        need = target_frames * 4
+        if log_mel.shape[1] >= need:
+            log_mel = log_mel[:, :need]
+        else:
+            log_mel = F.pad(log_mel, (0, 0, 0, need - log_mel.shape[1]), mode="replicate")
+        log_mel_12 = log_mel.reshape(wav_24k.shape[0], target_frames, 4, -1).mean(dim=2)  # [B, T, 64]
+
+        mfcc = log_mel_12 @ self.dct.to(device=device, dtype=torch.float32)  # [B, T, 13]
+        d1 = self._delta(mfcc)
+        d2 = self._delta(d1)
+        feat = torch.cat([mfcc, d1, d2], dim=-1)  # [B, T, 39]
+
+        # Per-utterance CMVN (strips constant speaker vocal tract & mic bias)
+        mean = feat.mean(dim=1, keepdim=True)
+        std = feat.std(dim=1, keepdim=True).clamp_min(1e-5)
+        return (feat - mean) / std
+
+
+class CMVNMFCCKMeansLoss(nn.Module):
+    """Exp 4 Fix #3: Teacher-free HuBERT Iter-1 masked cluster prediction on 39-D CMVN MFCCs.
+
+    Uses offline K-means centroids fitted on train-clean-100 CMVN MFCCs (zero pretrained
+    neural teacher, zero labels) and predicts discrete cluster IDs from masked + clean mu.
+    """
+
+    def __init__(
+        self,
+        centroids_path: str,
+        latent_dim: int = 32,
+        sample_rate: int = 24000,
+        mask_prob: float = 0.40,
+        frame_size: int = 1920,
+    ):
+        super().__init__()
+        ckpt = torch.load(centroids_path, map_location="cpu", weights_only=False)
+        centroids = ckpt["centroids"].float()  # [K, 39]
+        self.num_clusters = centroids.shape[0]
+        self.mask_prob = mask_prob
+        self.frame_size = frame_size
+
+        self.extractor = CMVNMFCCExtractor(sample_rate=sample_rate, frame_size=frame_size)
+        self.register_buffer("centroids", centroids)
+        self.register_buffer("c_norm", centroids.pow(2).sum(dim=-1))
+        self.classifier = nn.Linear(latent_dim, self.num_clusters)
+
+    @torch.no_grad()
+    def extract_targets(self, wav_24k: torch.Tensor) -> torch.Tensor:
+        feat = self.extractor(wav_24k)  # [B, T, 39]
+        c = self.centroids.to(feat.device)
+        cn = self.c_norm.to(feat.device)
+        dists = feat.pow(2).sum(dim=-1, keepdim=True) + cn[None, None, :] - 2.0 * (feat @ c.T)
+        return dists.argmin(dim=-1)  # [B, T]
+
+    def forward_with_metrics(
+        self,
+        mu_clean: torch.Tensor,
+        wav_24k: torch.Tensor,
+        online_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, _ = mu_clean.shape
+        device = wav_24k.device
+        L = wav_24k.shape[-1]
+
+        targets = self.extract_targets(wav_24k)  # [B, T]
+        mask = _sample_span_mask(B, T, device, mask_prob=self.mask_prob)
+        audio_mask = mask.repeat_interleave(self.frame_size, dim=1)[:, :L].unsqueeze(1)
+        wav_masked = wav_24k.masked_fill(audio_mask, 0.0)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+            mu_masked, _ = online_model.encode_posterior(wav_masked)
+        logits_masked = self.classifier(mu_masked.float())
+        logits_clean = self.classifier(mu_clean.float())
+
+        loss_mask = F.cross_entropy(logits_masked[mask], targets[mask])
+        loss_clean = F.cross_entropy(logits_clean.reshape(-1, self.num_clusters), targets.reshape(-1))
+        total = loss_mask + 0.5 * loss_clean
+
+        with torch.no_grad():
+            acc_mask = (logits_masked[mask].argmax(dim=-1) == targets[mask]).float().mean().item()
+            acc_clean = (logits_clean.argmax(dim=-1) == targets).float().mean().item()
+            uniq = int(targets.unique().numel())
+        metrics = {
+            "km_loss_mask": round(float(loss_mask.item()), 4),
+            "km_loss_clean": round(float(loss_clean.item()), 4),
+            "km_mask_acc": round(100.0 * acc_mask, 2),
+            "km_clean_acc": round(100.0 * acc_clean, 2),
+            "km_batch_codes": uniq,
+        }
+        return total, metrics

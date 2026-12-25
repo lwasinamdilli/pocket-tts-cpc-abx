@@ -31,11 +31,14 @@ from torch.utils.data import DataLoader
 from data import DEFAULT_DATA_DIR, DeterministicCropDataset
 from eval_abx import SpeakerSimilarityScorer, evaluate_model
 from losses import (
+    BestRQLoss,
+    CMVNMFCCKMeansLoss,
     CPCLoss,
     MaskedEMAPredictionLoss,
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
     VoiceShiftContrastiveLoss,
+    VoiceShiftCosineLoss,
     WavLMDistillLoss,
     feature_matching_loss,
     hinge_disc_loss,
@@ -168,6 +171,27 @@ def measure_encoder_grad_norms(
             assert aux_module is not None
             m_l, _ = aux_module.forward_with_metrics(x_sub, model, ema_model, use_amp=use_amp)
             aux_loss = args.lambda_mask * m_l
+        elif mode == "vshift_cos":
+            assert aux_module is not None
+            v_l, _ = aux_module.forward_with_metrics(mu, x_sub, ema_model, use_amp=use_amp)
+            aux_loss = args.lambda_vshift_cos * v_l + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
+        elif mode == "best_rq":
+            assert aux_module is not None
+            b_l, _ = aux_module.forward_with_metrics(mu, x_sub, model, use_amp=use_amp)
+            aux_loss = args.lambda_cluster * b_l
+        elif mode == "cmvn_kmeans":
+            assert aux_module is not None
+            k_l, _ = aux_module.forward_with_metrics(mu, x_sub, model, use_amp=use_amp)
+            aux_loss = args.lambda_cluster * k_l
+        elif mode == "kmeans_vshift":
+            assert isinstance(aux_module, nn.ModuleDict)
+            k_l, _ = aux_module["km"].forward_with_metrics(mu, x_sub, model, use_amp=use_amp)
+            v_l, _ = aux_module["vs"].forward_with_metrics(mu, x_sub, ema_model, use_amp=use_amp)
+            aux_loss = (
+                args.lambda_cluster * k_l
+                + args.lambda_vshift_cos * v_l
+                + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
+            )
         else:
             raise ValueError(f"Unknown mode={mode}")
 
@@ -223,7 +247,19 @@ def build_argparser() -> argparse.ArgumentParser:
         "--mode",
         type=str,
         required=True,
-        choices=["none", "wavlm", "cpc", "vshift", "demean", "masked", "vshift_demean"],
+        choices=[
+            "none",
+            "wavlm",
+            "cpc",
+            "vshift",
+            "demean",
+            "masked",
+            "vshift_demean",
+            "vshift_cos",
+            "best_rq",
+            "cmvn_kmeans",
+            "kmeans_vshift",
+        ],
     )
     p.add_argument("--run-name", type=str, default=None)
     p.add_argument("--out-dir", type=str, default="/dev/shm/abx_runs")
@@ -271,8 +307,11 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--cpc-neg-mode", type=str, default="same", choices=["same", "xbatch", "mixed"])
     p.add_argument("--cpc-target", type=str, default="mu", choices=["mu", "pre_tr"])
     p.add_argument("--lambda-vshift", type=float, default=0.2)
+    p.add_argument("--lambda-vshift-cos", type=float, default=5.0)
     p.add_argument("--lambda-demean", type=float, default=0.5)
     p.add_argument("--lambda-mask", type=float, default=0.2)
+    p.add_argument("--lambda-cluster", type=float, default=1.0)
+    p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
 
     # Logging, eval & device
     p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -381,6 +420,34 @@ def main():
             latent_dim=cfg.latent_dim, hidden_dim=128, frame_size=model.frame_size
         ).to(device)
         aux_params = list(aux_module.parameters())
+    elif args.mode == "vshift_cos":
+        aux_module = VoiceShiftCosineLoss(max_offset_frames=12, frame_size=model.frame_size).to(device)
+    elif args.mode == "best_rq":
+        set_seed(args.seed + 4004)
+        aux_module = BestRQLoss(
+            latent_dim=cfg.latent_dim, sample_rate=cfg.sample_rate, frame_size=model.frame_size
+        ).to(device)
+        aux_params = list(aux_module.classifier.parameters())
+    elif args.mode == "cmvn_kmeans":
+        set_seed(args.seed + 5005)
+        aux_module = CMVNMFCCKMeansLoss(
+            centroids_path=args.kmeans_path,
+            latent_dim=cfg.latent_dim,
+            sample_rate=cfg.sample_rate,
+            frame_size=model.frame_size,
+        ).to(device)
+        aux_params = list(aux_module.classifier.parameters())
+    elif args.mode == "kmeans_vshift":
+        set_seed(args.seed + 6006)
+        km = CMVNMFCCKMeansLoss(
+            centroids_path=args.kmeans_path,
+            latent_dim=cfg.latent_dim,
+            sample_rate=cfg.sample_rate,
+            frame_size=model.frame_size,
+        ).to(device)
+        vs = VoiceShiftCosineLoss(max_offset_frames=12, frame_size=model.frame_size).to(device)
+        aux_module = nn.ModuleDict({"km": km, "vs": vs})
+        aux_params = list(km.classifier.parameters())
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -626,6 +693,39 @@ def main():
                 l_aux_weighted = args.lambda_mask * l_aux_raw
                 if mb_i == 0:
                     aux_extra = m_m
+            elif args.mode == "vshift_cos":
+                assert aux_module is not None
+                l_vs, v_m = aux_module.forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)
+                l_dm = mu.mean(dim=1).pow(2).mean()
+                l_aux_raw = l_vs
+                l_aux_weighted = args.lambda_vshift_cos * l_vs + args.lambda_demean * l_dm
+                if mb_i == 0:
+                    aux_extra = {**v_m, "demean_sq": round(float(l_dm.item()), 4)}
+            elif args.mode == "best_rq":
+                assert aux_module is not None
+                l_aux_raw, b_m = aux_module.forward_with_metrics(mu, wav, model, use_amp=use_amp)
+                l_aux_weighted = args.lambda_cluster * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = b_m
+            elif args.mode == "cmvn_kmeans":
+                assert aux_module is not None
+                l_aux_raw, k_m = aux_module.forward_with_metrics(mu, wav, model, use_amp=use_amp)
+                l_aux_weighted = args.lambda_cluster * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = k_m
+            elif args.mode == "kmeans_vshift":
+                assert isinstance(aux_module, nn.ModuleDict)
+                l_km, k_m = aux_module["km"].forward_with_metrics(mu, wav, model, use_amp=use_amp)
+                l_vs, v_m = aux_module["vs"].forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)
+                l_dm = mu.mean(dim=1).pow(2).mean()
+                l_aux_raw = l_km
+                l_aux_weighted = (
+                    args.lambda_cluster * l_km
+                    + args.lambda_vshift_cos * l_vs
+                    + args.lambda_demean * l_dm
+                )
+                if mb_i == 0:
+                    aux_extra = {**k_m, **v_m, "demean_sq": round(float(l_dm.item()), 4)}
 
             total_g_loss = (codec_loss + l_aux_weighted) / args.grad_accum
             total_g_loss.backward()

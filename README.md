@@ -94,7 +94,20 @@ To attack all 3 remaining issues directly on the 32-D bottleneck **without any p
 **What we learned across all 12 runs (Exp 1 → Exp 3):**
 1. **`exp3_demean_spk` was the cleanest teacher-free winner:** only teacher-free run to beat Run A at step 4k (`29.73%` vs `30.34%`) and kept the lowest speaker gap (`3.80%`) at strong voice cloning (`SpkSim = 0.803`, `STOI = 0.747`).
 2. **`exp3_vshift` jumped fast early (`32.8%` @ 1k, within 1.4 pts of WavLM) and never drifted back up (`32.26%` @ 6k),** but plateaued because in-batch InfoNCE negatives still hit `96.8%` accuracy by pushing individual frames into `23.8` orthogonal directions rather than clustering repeated phonemes together.
-3. **Every teacher-free contrastive objective hit a ~30% across-ABX wall vs. WavLM's `22.02%`.** Contrastive losses optimize *instance uniqueness* (making every 80 ms frame unique), while WavLM provides *shared phonetic clusters* across speakers. Breaking past ~30% without a pretrained teacher likely requires **non-contrastive voice invariance** (dropping InfoNCE negatives since VAE reconstruction already prevents collapse) and/or **discrete cluster targets** (HuBERT-style CMVN-MFCC k-means or BEST-RQ masked prediction).
+3. **Every teacher-free contrastive objective hit a ~30% across-ABX wall vs. WavLM's `22.02%`.** Contrastive losses optimize *instance uniqueness* (making every 80 ms frame unique), while WavLM provides *shared phonetic clusters* across speakers.
+
+---
+
+### Experiment 4 (Running Live) — Breaking the 30% Wall via Clustering & Non-Contrastive Invariance
+
+All 4 runs use the dedicated decoder speaker branch (`--speaker-branch`) from Exp 3 so `mu` can focus purely on speaker-invariant speech content, 6,000 steps, same `init_codec_s42.pt`, W&B group `exp4_clustering`:
+
+| Run | Idea | Step-1 Grad Cos | W&B Run |
+| --- | --- | :---: | --- |
+| `exp4_vshift_cosine` | **Non-Contrastive Voice-Shift (`λ=5.0`):** Pure cosine pull `1 - cos(mu(orig), sg(ema_mu(shifted)))` with random `2–12` frame prefix offset and ZERO contrastive negatives (VAE reconstruction prevents collapse). | `+0.05` | [aqs3qsgy](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/aqs3qsgy) |
+| `exp4_best_rq` | **BEST-RQ (`K=512`):** Frozen random projection + random codebook on speaker-normalized (CMVN) 50 Hz log-Mel stacked 4× to 12.5 Hz; masked (`1.0×`) + clean (`0.5×`) cross-entropy on `mu`. | **`+0.30`** | [bq8s1ot0](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/bq8s1ot0) |
+| `exp4_cmvn_kmeans` | **HuBERT Iter-1 (`K=100`):** Offline k-means (`fit_kmeans.py`, perplexity `93.2/100` on 321k frames) on 39-D CMVN MFCCs (zero pretrained neural nets); masked (`1.0×`) + clean (`0.5×`) cross-entropy on `mu`. | `-0.02` | [pl1o6236](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/pl1o6236) |
+| `exp4_combo_kmeans_vshift` | **Combo (`cmvn_kmeans` + `vshift_cosine`):** HuBERT Iter-1 discrete clusters + non-contrastive voice-shift invariance + decoder speaker branch. | **`+0.17`** | [jmzg6be1](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/jmzg6be1) |
 
 ---
 

@@ -56,14 +56,16 @@ def main():
         "--grid",
         type=str,
         default="4run",
-        choices=["3run", "4run", "cpc-fixes", "exp3-fixes"],
+        choices=["3run", "4run", "cpc-fixes", "exp3-fixes", "exp4-clustering"],
         help=(
             "3run: A+B on GPU0, C on GPU1. "
             "4run: A+B on GPU0, C(0.1)+C(0.3) on GPU1. "
             "cpc-fixes: 4 CPC fix ablations (exp2). "
-            "exp3-fixes: Voice-shift, De-mean+SpeakerBranch, Masked-EMA, and Voice-shift+De-mean combo (exp3)."
+            "exp3-fixes: Voice-shift, De-mean+SpeakerBranch, Masked-EMA, combo (exp3). "
+            "exp4-clustering: Non-contrastive vshift, BEST-RQ, CMVN-MFCC k-means, and kmeans+vshift combo (exp4)."
         ),
     )
+    p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
     p.add_argument("--init-checkpoint", type=str, default=None, help="Reuse an existing shared init checkpoint")
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--eval-at-zero", action="store_true")
@@ -104,7 +106,79 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp3-fixes":
+    if args.grid == "exp4-clustering":
+        km_path = Path(args.kmeans_path)
+        if not km_path.exists():
+            subprocess.run(
+                [
+                    py,
+                    str(script_dir / "fit_kmeans.py"),
+                    "--data-dir",
+                    args.data_dir,
+                    "--split",
+                    args.train_split,
+                    "--out",
+                    str(km_path),
+                ],
+                check=True,
+            )
+        jobs = [
+            {
+                "name": "exp4_vshift_cosine",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "vshift_cos",
+                    "--speaker-branch",
+                    "--lambda-vshift-cos",
+                    "5.0",
+                    "--lambda-demean",
+                    "0.2",
+                ],
+            },
+            {
+                "name": "exp4_best_rq",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "best_rq",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "1.0",
+                ],
+            },
+            {
+                "name": "exp4_cmvn_kmeans",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "cmvn_kmeans",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "1.0",
+                    "--kmeans-path",
+                    str(km_path),
+                ],
+            },
+            {
+                "name": "exp4_combo_kmeans_vshift",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "kmeans_vshift",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "1.0",
+                    "--lambda-vshift-cos",
+                    "5.0",
+                    "--lambda-demean",
+                    "0.2",
+                    "--kmeans-path",
+                    str(km_path),
+                ],
+            },
+        ]
+    elif args.grid == "exp3-fixes":
         jobs = [
             {
                 "name": "exp3_vshift",
