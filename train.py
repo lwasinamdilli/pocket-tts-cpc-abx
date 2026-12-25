@@ -35,6 +35,8 @@ from losses import (
     CMVNMFCCKMeansLoss,
     CPCLoss,
     Iter2KMeansLoss,
+    MaskedContextMFCCLoss,
+    MaskedContextNCELoss,
     MaskedEMAPredictionLoss,
     MiniHuBERTDistillLoss,
     MultiScaleMelLoss,
@@ -47,6 +49,7 @@ from losses import (
     hinge_gen_loss,
 )
 from mimi_vae import MimiVAEConfig, PocketMimiVAE, count_params
+from speech_rank import SpeechRankLoss
 
 
 def set_seed(seed: int) -> None:
@@ -112,10 +115,14 @@ def measure_encoder_grad_norms(
     mode: str,
     x: torch.Tensor,
     args: argparse.Namespace,
+    speakers: torch.Tensor | None = None,
+    rank_lambda_now: float = 1.0,
+    rank_triples: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Non-destructively measure ||grad_enc(codec_loss)||, ||grad_enc(weighted_aux)||, and their cosine alignment."""
-    # Cap micro-batch to 4 items so grad-norm check never spikes VRAM
-    x_sub = x[: min(4, x.shape[0])]
+    # Cap micro-batch to 4 items (except speech_rank modes which need full micro-batch speakers)
+    use_rank = mode in ("speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank")
+    x_sub = x if use_rank else x[: min(4, x.shape[0])]
     enc_params = model.encoder_parameters()
     model.zero_grad(set_to_none=True)
     if aux_module is not None:
@@ -123,8 +130,9 @@ def measure_encoder_grad_norms(
 
     use_amp = args.bf16 and x_sub.is_cuda
     use_pre_tr = mode == "cpc" and args.cpc_target == "pre_tr"
+    need_h_conv = mode in ("rank_ctx_nce", "rank_ctx_mfcc")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-        out = model(x_sub, return_pre_tr=use_pre_tr)
+        out = model(x_sub, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv)
     x_hat = out["x_hat"].float()
     mu = out["mu"].float()
     l_kl = out["kl_loss"].float()
@@ -214,20 +222,43 @@ def measure_encoder_grad_norms(
                 + args.lambda_vshift_cos * v_l
                 + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
             )
+        elif mode == "speech_rank":
+            assert isinstance(aux_module, SpeechRankLoss)
+            triples = rank_triples if rank_triples is not None else aux_module.mine(x_sub, speakers)
+            aux_loss = max(rank_lambda_now, 1.0) * aux_module.rank(mu, triples)
+        elif mode == "rank_ctx_nce":
+            assert isinstance(aux_module, nn.ModuleDict)
+            triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
+            l_r = aux_module["rank"].rank(mu, triples)
+            l_c, _ = aux_module["ctx"].forward_with_metrics(mu, out["h_conv"], model, use_amp=use_amp)
+            aux_loss = rank_lambda_now * l_r + args.lambda_ctx * l_c
+        elif mode == "rank_ctx_mfcc":
+            assert isinstance(aux_module, nn.ModuleDict)
+            triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
+            l_r = aux_module["rank"].rank(mu, triples)
+            l_c, _ = aux_module["ctx"].forward_with_metrics(mu, out["h_conv"], x_sub, model, use_amp=use_amp)
+            aux_loss = rank_lambda_now * l_r + args.lambda_ctx * l_c
+        elif mode == "hubert_rank":
+            assert isinstance(aux_module, nn.ModuleDict)
+            triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
+            l_r = aux_module["rank"].rank(mu, triples)
+            l_h = aux_module["hubert"](mu, x_sub)
+            aux_loss = rank_lambda_now * l_r + args.lambda_wavlm * l_h
         else:
             raise ValueError(f"Unknown mode={mode}")
 
-        grads_aux = torch.autograd.grad(aux_loss, enc_params, allow_unused=True)
-        gn_aux = math.sqrt(
-            sum(g.detach().float().pow(2).sum().item() for g in grads_aux if g is not None)
-        )
-        dot = sum(
-            (gc.detach().float() * ga.detach().float()).sum().item()
-            for gc, ga in zip(grads_codec, grads_aux)
-            if gc is not None and ga is not None
-        )
-        grad_cos = dot / max(gn_codec * gn_aux, 1e-12)
-        del grads_aux
+        if aux_loss.requires_grad:
+            grads_aux = torch.autograd.grad(aux_loss, enc_params, allow_unused=True)
+            gn_aux = math.sqrt(
+                sum(g.detach().float().pow(2).sum().item() for g in grads_aux if g is not None)
+            )
+            dot = sum(
+                (gc.detach().float() * ga.detach().float()).sum().item()
+                for gc, ga in zip(grads_codec, grads_aux)
+                if gc is not None and ga is not None
+            )
+            grad_cos = dot / max(gn_codec * gn_aux, 1e-12)
+            del grads_aux
 
     del out, x_hat, mu, real_fmaps, fake_logits, fake_fmaps, grads_codec
     model.zero_grad(set_to_none=True)
@@ -285,6 +316,10 @@ def build_argparser() -> argparse.ArgumentParser:
             "iter2_demean",
             "iter2_vshift",
             "mini_hubert",
+            "speech_rank",
+            "rank_ctx_nce",
+            "rank_ctx_mfcc",
+            "hubert_rank",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -342,6 +377,14 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--mini-hubert-path", type=str, default="/dev/shm/abx_data/mini_hubert/mini_hubert_iter2.pt")
     p.add_argument("--clean-weight", type=float, default=0.5, help="Weight on unmasked cluster CE (0.0 = 100% masked-only HuBERT)")
     p.add_argument("--bidir-mask-head", action="store_true", help="Training-only 2-layer bidirectional Transformer head for masked cluster prediction")
+    # SpeechRankLoss & Joint Context Prediction (Exp 8)
+    p.add_argument("--rank-threshold", type=float, default=0.30)
+    p.add_argument("--rank-margin", type=float, default=0.15)
+    p.add_argument("--rank-draws", type=int, default=32)
+    p.add_argument("--rank-warmup", type=int, default=500)
+    p.add_argument("--rank-ramp", type=int, default=500)
+    p.add_argument("--rank-target-ratio", type=float, default=0.10, help="Target rank/codec grad norm ratio after warmup")
+    p.add_argument("--lambda-ctx", type=float, default=0.5)
 
     # Logging, eval & device
     p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -511,6 +554,42 @@ def main():
             latent_dim=cfg.latent_dim,
         ).to(device)
         aux_params = aux_module.trainable_parameters()
+    elif args.mode == "speech_rank":
+        aux_module = SpeechRankLoss(
+            threshold=args.rank_threshold, margin=args.rank_margin, draws=args.rank_draws
+        ).to(device)
+    elif args.mode == "rank_ctx_nce":
+        set_seed(args.seed + 9101)
+        rk = SpeechRankLoss(
+            threshold=args.rank_threshold, margin=args.rank_margin, draws=args.rank_draws
+        ).to(device)
+        ctx = MaskedContextNCELoss(latent_dim=cfg.latent_dim).to(device)
+        aux_module = nn.ModuleDict({"rank": rk, "ctx": ctx})
+        aux_params = list(ctx.parameters())
+    elif args.mode == "rank_ctx_mfcc":
+        set_seed(args.seed + 9202)
+        rk = SpeechRankLoss(
+            threshold=args.rank_threshold, margin=args.rank_margin, draws=args.rank_draws
+        ).to(device)
+        ctx = MaskedContextMFCCLoss(
+            centroids_path=args.kmeans_path,
+            latent_dim=cfg.latent_dim,
+            sample_rate=cfg.sample_rate,
+            frame_size=model.frame_size,
+        ).to(device)
+        aux_module = nn.ModuleDict({"rank": rk, "ctx": ctx})
+        aux_params = list(ctx.head.parameters())
+    elif args.mode == "hubert_rank":
+        set_seed(args.seed + 9303)
+        rk = SpeechRankLoss(
+            threshold=args.rank_threshold, margin=args.rank_margin, draws=args.rank_draws
+        ).to(device)
+        mh = MiniHuBERTDistillLoss(
+            ckpt_path=args.mini_hubert_path,
+            latent_dim=cfg.latent_dim,
+        ).to(device)
+        aux_module = nn.ModuleDict({"rank": rk, "hubert": mh})
+        aux_params = mh.trainable_parameters()
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -522,6 +601,7 @@ def main():
     opt_d = torch.optim.AdamW(disc.parameters(), lr=args.lr, betas=(0.5, 0.9), weight_decay=0.0)
 
     # Deterministic crop dataset (exact same order & crops across A, B, C)
+    use_rank_mode = args.mode in ("speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank")
     split_dir = Path(args.data_dir) / "LibriSpeech" / args.train_split
     dataset = DeterministicCropDataset(
         split_dir=split_dir,
@@ -529,6 +609,7 @@ def main():
         sample_rate=cfg.sample_rate,
         total_samples=args.steps * args.batch_size * args.grad_accum,
         seed=args.seed,
+        return_speaker=use_rank_mode,
     )
     loader = DataLoader(
         dataset,
@@ -642,6 +723,12 @@ def main():
     loader_iter = iter(loader)
     g_params_all = [p for pg in opt_g.param_groups for p in pg["params"]]
 
+    # Separate RNG & auto-calibration state for SpeechRankLoss (speech_rank_notes.md)
+    rank_sampling_gen = torch.Generator(device=device).manual_seed(args.seed + 1000)
+    rank_target_lambda: float | None = None
+    rank_calib_ratios: list[float] = []
+    need_h_conv = args.mode in ("rank_ctx_nce", "rank_ctx_mfcc")
+
     for step in range(1, args.steps + 1):
         # Update cosine LR
         lr_now = cosine_lr(step - 1, args.steps, args.warmup_steps, args.lr, args.min_lr)
@@ -651,13 +738,63 @@ def main():
             pg["lr"] = lr_now
 
         # Fetch grad_accum micro-batches deterministically
-        micro_batches = [next(loader_iter).to(device, non_blocking=True) for _ in range(args.grad_accum)]
+        micro_batches = []
+        micro_speakers: list[torch.Tensor | None] = []
+        for _ in range(args.grad_accum):
+            item = next(loader_iter)
+            if use_rank_mode:
+                w_mb, spk_mb = item
+                micro_batches.append(w_mb.to(device, non_blocking=True))
+                micro_speakers.append(spk_mb.to(device, non_blocking=True))
+            else:
+                micro_batches.append(item.to(device, non_blocking=True))
+                micro_speakers.append(None)
+
+        # Pre-mine SpeechRank triples once per micro-batch (shared by grad diagnostics & update)
+        micro_triples: list[torch.Tensor | None] = [None] * args.grad_accum
+        if use_rank_mode:
+            rk_mod = aux_module if isinstance(aux_module, SpeechRankLoss) else aux_module["rank"]
+            for mb_i in range(args.grad_accum):
+                micro_triples[mb_i] = rk_mod.mine(
+                    micro_batches[mb_i], micro_speakers[mb_i], generator=rank_sampling_gen
+                )
+
+        # SpeechRank warmup (steps 1..rank_warmup), calibration at step rank_warmup, ramp over rank_ramp
+        rank_lambda_now = 0.0
+        if use_rank_mode:
+            if args.rank_warmup - 4 <= step <= args.rank_warmup and micro_triples[0] is not None and len(micro_triples[0]) > 0:
+                # Calibrate codec / rank grad norm ratio over the last 5 warmup steps
+                c_diag = measure_encoder_grad_norms(
+                    model, ema_model, disc, mel_fn, rk_mod, "speech_rank",
+                    micro_batches[0], args, speakers=micro_speakers[0],
+                    rank_lambda_now=1.0, rank_triples=micro_triples[0],
+                )
+                if c_diag["gn_enc_aux"] > 1e-6:
+                    rank_calib_ratios.append(c_diag["gn_enc_codec"] / c_diag["gn_enc_aux"])
+                if step == args.rank_warmup:
+                    if rank_calib_ratios:
+                        med = sorted(rank_calib_ratios)[len(rank_calib_ratios) // 2]
+                        rank_target_lambda = float(max(0.5, min(50.0, args.rank_target_ratio * med)))
+                    else:
+                        rank_target_lambda = 5.0
+                    print(
+                        f"[{run_name}] SpeechRank calibrated at step {step}: "
+                        f"median(codec/rank)={med if rank_calib_ratios else -1:.2f} -> "
+                        f"frozen target lambda_rank={rank_target_lambda:.3f}",
+                        flush=True,
+                    )
+            if step > args.rank_warmup and rank_target_lambda is not None:
+                ramp_frac = min(1.0, (step - args.rank_warmup) / max(1, args.rank_ramp))
+                rank_lambda_now = rank_target_lambda * ramp_frac
 
         # Optional periodic encoder gradient norm diagnostic (on first micro-batch)
         gn_diag: dict[str, float] | None = None
         if step in grad_check_steps:
             gn_diag = measure_encoder_grad_norms(
-                model, ema_model, disc, mel_fn, aux_module, args.mode, micro_batches[0], args
+                model, ema_model, disc, mel_fn, aux_module, args.mode, micro_batches[0], args,
+                speakers=micro_speakers[0],
+                rank_lambda_now=rank_lambda_now,
+                rank_triples=micro_triples[0],
             )
 
         # ---- 1. Discriminator update (bf16 convs, detached fakes, zero extra graph) ----
@@ -693,7 +830,7 @@ def main():
         use_pre_tr = args.mode == "cpc" and args.cpc_target == "pre_tr"
         for mb_i, wav in enumerate(micro_batches):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                out = model(wav, return_pre_tr=use_pre_tr)
+                out = model(wav, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv)
             x_hat = out["x_hat"].float()
             mu = out["mu"].float()
             logvar = out["logvar"].float()
@@ -737,6 +874,63 @@ def main():
                 l_aux_weighted = args.lambda_wavlm * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {"hubert_cos_sim": round(1.0 - float(l_aux_raw.item()), 4)}
+            elif args.mode == "speech_rank":
+                assert isinstance(aux_module, SpeechRankLoss)
+                triples = micro_triples[mb_i]
+                assert triples is not None
+                l_aux_raw = aux_module.rank(mu, triples)
+                l_aux_weighted = rank_lambda_now * l_aux_raw if rank_lambda_now > 0.0 else torch.zeros((), device=device)
+                if mb_i == 0:
+                    aux_extra = {
+                        "rank_loss": round(float(l_aux_raw.item()), 4),
+                        "rank_triples": int(len(triples)),
+                        "rank_lambda": round(rank_lambda_now, 4),
+                    }
+            elif args.mode == "rank_ctx_nce":
+                assert isinstance(aux_module, nn.ModuleDict)
+                triples = micro_triples[mb_i]
+                assert triples is not None
+                l_r = aux_module["rank"].rank(mu, triples)
+                l_c, c_m = aux_module["ctx"].forward_with_metrics(mu, out["h_conv"], model, use_amp=use_amp)
+                l_aux_raw = l_c
+                l_aux_weighted = args.lambda_ctx * l_c + (rank_lambda_now * l_r if rank_lambda_now > 0.0 else 0.0)
+                if mb_i == 0:
+                    aux_extra = {
+                        **c_m,
+                        "rank_loss": round(float(l_r.item()), 4),
+                        "rank_triples": int(len(triples)),
+                        "rank_lambda": round(rank_lambda_now, 4),
+                    }
+            elif args.mode == "rank_ctx_mfcc":
+                assert isinstance(aux_module, nn.ModuleDict)
+                triples = micro_triples[mb_i]
+                assert triples is not None
+                l_r = aux_module["rank"].rank(mu, triples)
+                l_c, c_m = aux_module["ctx"].forward_with_metrics(mu, out["h_conv"], wav, model, use_amp=use_amp)
+                l_aux_raw = l_c
+                l_aux_weighted = args.lambda_ctx * l_c + (rank_lambda_now * l_r if rank_lambda_now > 0.0 else 0.0)
+                if mb_i == 0:
+                    aux_extra = {
+                        **c_m,
+                        "rank_loss": round(float(l_r.item()), 4),
+                        "rank_triples": int(len(triples)),
+                        "rank_lambda": round(rank_lambda_now, 4),
+                    }
+            elif args.mode == "hubert_rank":
+                assert isinstance(aux_module, nn.ModuleDict)
+                triples = micro_triples[mb_i]
+                assert triples is not None
+                l_r = aux_module["rank"].rank(mu, triples)
+                l_h = aux_module["hubert"](mu, wav)
+                l_aux_raw = l_h
+                l_aux_weighted = args.lambda_wavlm * l_h + (rank_lambda_now * l_r if rank_lambda_now > 0.0 else 0.0)
+                if mb_i == 0:
+                    aux_extra = {
+                        "hubert_cos_sim": round(1.0 - float(l_h.item()), 4),
+                        "rank_loss": round(float(l_r.item()), 4),
+                        "rank_triples": int(len(triples)),
+                        "rank_lambda": round(rank_lambda_now, 4),
+                    }
             elif args.mode == "vshift":
                 assert aux_module is not None
                 l_aux_raw, v_m = aux_module.forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)

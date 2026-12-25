@@ -1286,3 +1286,147 @@ class MiniHuBERTDistillLoss(nn.Module):
         pred = self.proj(mu)
         cos = F.cosine_similarity(pred, target, dim=-1)
         return (1.0 - cos).mean()
+
+
+# ---------------------------------------------------------------------------
+# Exp 8: Leak-Free Masked Context Prediction Heads (User's Joint Architecture)
+# ---------------------------------------------------------------------------
+
+class _BidirContextHead(nn.Module):
+    """Training-only 2-layer bidirectional Transformer head on masked 32-D mu."""
+
+    def __init__(self, latent_dim: int = 32, bidir_dim: int = 128, num_layers: int = 2, out_dim: int = 32):
+        super().__init__()
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=bidir_dim,
+            nhead=4,
+            dim_feedforward=bidir_dim * 4,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.in_proj = nn.Linear(latent_dim, bidir_dim)
+        self.pos = nn.Parameter(torch.randn(1, 256, bidir_dim) * 0.02)
+        self.tr = nn.TransformerEncoder(enc_layer, num_layers=num_layers, enable_nested_tensor=False)
+        self.out_proj = nn.Linear(bidir_dim, out_dim)
+
+    def forward(self, mu_masked: torch.Tensor) -> torch.Tensor:
+        T = mu_masked.shape[1]
+        h = self.in_proj(mu_masked) + self.pos[:, :T, :]
+        return self.out_proj(self.tr(h))
+
+
+class MaskedContextNCELoss(nn.Module):
+    """Leak-free masked context prediction (100% cluster-free, zero teacher).
+
+    Masks 2-4 frame spans (~40%) on h_conv BEFORE encoder_transformer (so future frames
+    cannot leak masked audio backward), runs encoder_transformer -> mu_masked -> 2-layer
+    bidirectional head, and predicts stop-grad clean mu via in-batch InfoNCE on masked frames.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        bidir_dim: int = 128,
+        num_layers: int = 2,
+        mask_prob: float = 0.40,
+        temperature: float = 0.1,
+    ):
+        super().__init__()
+        self.mask_prob = mask_prob
+        self.temperature = temperature
+        self.head = _BidirContextHead(latent_dim, bidir_dim, num_layers, out_dim=latent_dim)
+
+    def forward_with_metrics(
+        self,
+        mu_clean: torch.Tensor,
+        h_conv: torch.Tensor,
+        online_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, D = mu_clean.shape
+        device = mu_clean.device
+        mask = _sample_span_mask(B, T, device, mask_prob=self.mask_prob)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+            mu_masked = online_model.encode_masked_from_conv(h_conv, mask)
+        pred = self.head(mu_masked.float())  # [B, T, D]
+
+        flat_idx = torch.nonzero(mask.reshape(-1), as_tuple=False).squeeze(1)
+        q = F.normalize(pred.reshape(B * T, D)[flat_idx], dim=-1)  # [M, D]
+        k = F.normalize(mu_clean.detach().float().reshape(B * T, D), dim=-1)  # [B*T, D]
+        logits = (q @ k.T) / self.temperature
+        loss = F.cross_entropy(logits, flat_idx)
+
+        with torch.no_grad():
+            acc = (logits.argmax(dim=-1) == flat_idx).float().mean().item()
+            pos_cos = (q * k[flat_idx]).sum(dim=-1).mean().item()
+        metrics = {
+            "ctx_loss": round(float(loss.item()), 4),
+            "ctx_acc": round(100.0 * acc, 2),
+            "ctx_pos_cos": round(float(pos_cos), 4),
+            "ctx_mi_nats": round(math.log(B * T) - float(loss.item()), 4),
+        }
+        return loss, metrics
+
+
+class MaskedContextMFCCLoss(nn.Module):
+    """Leak-free masked context prediction targeting CMVN-MFCC K=100 discrete clusters.
+
+    Reuses h_conv (zero extra SEANetEncoder pass) and masks BEFORE encoder_transformer.
+    """
+
+    def __init__(
+        self,
+        centroids_path: str,
+        latent_dim: int = 32,
+        bidir_dim: int = 128,
+        num_layers: int = 2,
+        sample_rate: int = 24000,
+        mask_prob: float = 0.40,
+        frame_size: int = 1920,
+    ):
+        super().__init__()
+        ckpt = torch.load(centroids_path, map_location="cpu", weights_only=False)
+        centroids = ckpt["centroids"].float()
+        self.num_clusters = centroids.shape[0]
+        self.mask_prob = mask_prob
+        self.extractor = CMVNMFCCExtractor(sample_rate=sample_rate, frame_size=frame_size)
+        self.register_buffer("centroids", centroids)
+        self.register_buffer("c_norm", centroids.pow(2).sum(dim=-1))
+        self.head = _BidirContextHead(latent_dim, bidir_dim, num_layers, out_dim=self.num_clusters)
+
+    @torch.no_grad()
+    def extract_targets(self, wav_24k: torch.Tensor) -> torch.Tensor:
+        feat = self.extractor(wav_24k)
+        c = self.centroids.to(feat.device)
+        cn = self.c_norm.to(feat.device)
+        dists = feat.pow(2).sum(dim=-1, keepdim=True) + cn[None, None, :] - 2.0 * (feat @ c.T)
+        return dists.argmin(dim=-1)
+
+    def forward_with_metrics(
+        self,
+        mu_clean: torch.Tensor,
+        h_conv: torch.Tensor,
+        wav_24k: torch.Tensor,
+        online_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, _ = mu_clean.shape
+        device = mu_clean.device
+        targets = self.extract_targets(wav_24k)
+        mask = _sample_span_mask(B, T, device, mask_prob=self.mask_prob)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+            mu_masked = online_model.encode_masked_from_conv(h_conv, mask)
+        logits = self.head(mu_masked.float())  # [B, T, K]
+        loss = F.cross_entropy(logits[mask], targets[mask])
+
+        with torch.no_grad():
+            acc = (logits[mask].argmax(dim=-1) == targets[mask]).float().mean().item()
+        metrics = {
+            "ctx_loss": round(float(loss.item()), 4),
+            "ctx_acc": round(100.0 * acc, 2),
+        }
+        return loss, metrics

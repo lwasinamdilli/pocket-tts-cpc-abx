@@ -570,12 +570,13 @@ class PocketMimiVAE(nn.Module):
         return x, orig_len
 
     def encode_posterior(
-        self, x: torch.Tensor, return_pre_tr: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self, x: torch.Tensor, return_pre_tr: bool = False, return_h_conv: bool = False
+    ) -> tuple[torch.Tensor, ...]:
         """Encode waveform [B, 1, L] -> (mu, logvar) each shaped [B, T, 32] at 12.5 Hz.
 
-        If return_pre_tr=True, also returns causal 12.5 Hz pooled SEANetEncoder features
-        [B, T, 512] taken BEFORE the RoPE causal Transformer (no clip-wide positional clock).
+        If return_pre_tr=True, also returns causal 12.5 Hz pooled SEANetEncoder features [B, T, 512].
+        If return_h_conv=True, also returns raw 200 Hz SEANetEncoder features [B, 512, T*16]
+        for leak-free masking before encoder_transformer.
         """
         assert x.dim() == 3, f"Expected [B, C, L], got {tuple(x.shape)}"
         x, _ = self.pad_to_frame_size(x)
@@ -586,6 +587,7 @@ class PocketMimiVAE(nn.Module):
         logvar = logvar.clamp(self.cfg.logvar_min, self.cfg.logvar_max)
         mu_t = mu.transpose(1, 2).contiguous()
         lv_t = logvar.transpose(1, 2).contiguous()
+        extras: list[torch.Tensor] = []
         if return_pre_tr:
             if self.downsample_stride > 1:
                 h_12hz = F.avg_pool1d(
@@ -593,8 +595,30 @@ class PocketMimiVAE(nn.Module):
                 )
             else:
                 h_12hz = h_conv
-            return mu_t, lv_t, h_12hz.transpose(1, 2).contiguous()
+            extras.append(h_12hz.transpose(1, 2).contiguous())
+        if return_h_conv:
+            extras.append(h_conv)
+        if extras:
+            return (mu_t, lv_t, *extras)
         return mu_t, lv_t
+
+    def encode_masked_from_conv(
+        self, h_conv: torch.Tensor, frame_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Leak-free masked forward reusing SEANetEncoder output h_conv [B, 512, T*stride].
+
+        Zeroes out masked 80ms spans BEFORE encoder_transformer so unmasked future frames
+        cannot leak masked content backward into a bidirectional context head.
+        """
+        if self.downsample_stride > 1:
+            m_hi = frame_mask.repeat_interleave(self.downsample_stride, dim=1)
+        else:
+            m_hi = frame_mask
+        h_masked = h_conv.masked_fill(m_hi[:, None, : h_conv.shape[-1]], 0.0)
+        h = self.encoder_transformer(h_masked)
+        stats = self.downsample(h)
+        mu, _ = stats.chunk(2, dim=1)
+        return mu.transpose(1, 2).contiguous()
 
     def decode_from_latent(
         self, z: torch.Tensor, spk_cond: torch.Tensor | None = None
@@ -626,15 +650,19 @@ class PocketMimiVAE(nn.Module):
         x: torch.Tensor,
         sample_posterior: bool | None = None,
         return_pre_tr: bool = False,
+        return_h_conv: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Full VAE forward pass."""
         orig_len = x.shape[-1]
-        need_h = return_pre_tr or self.use_speaker_branch
-        if need_h:
-            mu, logvar, h_pre_tr = self.encode_posterior(x, return_pre_tr=True)
-        else:
-            mu, logvar = self.encode_posterior(x, return_pre_tr=False)
-            h_pre_tr = None
+        need_pre = return_pre_tr or self.use_speaker_branch
+        enc_out = self.encode_posterior(x, return_pre_tr=need_pre, return_h_conv=return_h_conv)
+        mu, logvar = enc_out[0], enc_out[1]
+        idx = 2
+        h_pre_tr = None
+        if need_pre:
+            h_pre_tr = enc_out[idx]
+            idx += 1
+        h_conv = enc_out[idx] if return_h_conv else None
 
         spk_cond = None
         if self.use_speaker_branch and self.spk_proj is not None:
@@ -654,6 +682,8 @@ class PocketMimiVAE(nn.Module):
         }
         if return_pre_tr and h_pre_tr is not None:
             out["h_pre_tr"] = h_pre_tr
+        if return_h_conv and h_conv is not None:
+            out["h_conv"] = h_conv
         return out
 
     def encoder_parameters(self) -> list[nn.Parameter]:

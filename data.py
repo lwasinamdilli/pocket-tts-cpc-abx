@@ -122,6 +122,7 @@ class DeterministicCropDataset(Dataset):
         sample_rate: int = 24000,
         total_samples: int = 1_000_000,
         seed: int = 42,
+        return_speaker: bool = False,
     ):
         self.sample_rate = sample_rate
         self.crop_samples = int(round(crop_sec * sample_rate))
@@ -130,6 +131,7 @@ class DeterministicCropDataset(Dataset):
         )
         self.total_samples = total_samples
         self.seed = seed
+        self.return_speaker = return_speaker
 
         files = list_audio_files(split_dir)
         # Keep only files >= crop_sec so crops never need padding
@@ -178,7 +180,11 @@ class DeterministicCropDataset(Dataset):
             wav = np.pad(wav, (0, self.crop_samples - len(wav)))
 
         wav = np.clip(wav, -1.0, 1.0)
-        return torch.from_numpy(wav).unsqueeze(0)  # [1, crop_samples]
+        wav_t = torch.from_numpy(wav).unsqueeze(0)  # [1, crop_samples]
+        if self.return_speaker:
+            spk_id = int(path.stem.split("-")[0])
+            return wav_t, spk_id
+        return wav_t
 
 
 def main():

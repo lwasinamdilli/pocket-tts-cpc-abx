@@ -21,7 +21,8 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 4 (Clustering Breakthrough)** | **HuBERT Iter-1 (`CMVN-MFCC K=100`) + Speaker Branch** | `23.97%` *(6k)* (`24.50%` @ 4k) | `17.93%` | `0.745 / 0.834` | **Shattered the 30% wall!** Closed ~70% of the A → WavLM gap with **zero pretrained teacher**. |
 | **Exp 5 (Iter-2 vs. Matched 6k WavLM)** | **HuBERT Iter-2 (`K=256`) + Speaker Branch** | **`23.51%`** *(6k)* (`25.02%` @ 2k) | **`18.01%`** | **`0.771 / 0.848`** | **New best teacher-free ABX (`23.51%`) + massively beat matched WavLM-6k on STOI (`0.771` vs `0.706`), SpkSim (`0.848` vs `0.783`), and Mel (`0.337` vs `0.379`).** Matched WavLM-6k hit `19.10%` ABX (trading off audio quality). |
 | **Exp 6 (Stopped @ 8k — Ceiling Diagnosis)** | Iter-2 (`λ=1`, `λ=3`, `λ=3` + Bidir Head) vs. **WavLM-20k** | `24.00%` *(6k–8k)* | `18.44%` | `0.740 / 0.815` | **Crucial finding:** Scaling + `λ=3` + bidir head ALL hit an exact `~24.0%` floor (= the ABX of their `23.97%` Iter-1 labeler!) because `0.5×` unmasked loss memorized noisy labels. WavLM-20k plunged to **`17.19%`** @ 8k. |
-| **Exp 7 (Live Now — Breaking the 24% Floor)** | **100% Masked-Only** + **Self-Trained 15.8M Mini-HuBERT Distillation** | *running…* | *running…* | *running…* | Pretrained our own 15.8M bidirectional Mini-HuBERT from scratch on `train-clean-100` in 29m (`12.99%` within / `22.11%` across ABX on layer 6 CMVN); distilling it into Pocket TTS + testing 100% masked-only (`clean_weight=0.0`). |
+| **Exp 7 (Self-Trained Mini-HuBERT)** | **15.8M Mini-HuBERT Distill** *(unmodified Pocket TTS / +SpkBranch)* | **`22.50%`** *(6k)* (`22.65%` plain) | **`14.40%`** | **`0.710 / 0.861`** | **Beat 300M WavLM-6k on within-ABX (`14.40%` vs `15.81%`), STOI, SpkSim (`0.861` vs `0.783`), and Mel (`0.355` vs `0.379`) on plain unmodified Pocket TTS!** Only gap left is speaker gap (`8.25%` vs `3.29%`). Direct masked-only on codec failed (`30.5%–31.0%`). |
+| **Exp 8 (Live Now — SpeechRank + Joint Context)** | **`SpeechRankLoss`** (solo / +Leak-Free Masked Context / +Mini-HuBERT) | *running…* | *running…* | *running…* | Directly targets speaker invariance via zero-parameter cross-speaker spectral ranking (`SpeechRankLoss`), both standalone, paired with leak-free masked context prediction (`InfoNCE` & `MFCC`), and paired with Exp 7's `14.40%`-within Mini-HuBERT winner. |
 
 ---
 
@@ -168,28 +169,79 @@ We fit a second-round k-means codebook (`fit_iter2_kmeans.py`, `K=256`, perplexi
 
 ---
 
-### Experiment 7 (Running Live — 6,000 Steps) — 100% Masked-Only & Self-Trained 15.8M Mini-HuBERT Distillation
+### Experiment 7 (Complete — 6,000 Steps) — 100% Masked-Only & Self-Trained 15.8M Mini-HuBERT Distillation
 
 First, we trained a standalone **15.8M-parameter bidirectional Mini-HuBERT** (`train_mini_hubert.py`) from scratch on `train-clean-100` (zero pretrained weights, zero external data, 100% masked-only loss, 29 min total on 1 A100):
 - **Iter 1** (`K=100` on 50 Hz CMVN MFCCs, 5k steps): `42.4%` masked acc → `13.89%` within / `23.06%` across ABX (12.5 Hz layer 6).
 - **Iter 2** (`K=500` on Iter-1 layer-6 features, 6k steps): `35.6%` masked acc → **`12.99%` within / `22.11%` across ABX** (12.5 Hz layer 6 + per-clip CMVN).
 
-Then we launched 4 matched 6,000-step Pocket TTS runs (2 per A100, same `init_codec_s42.pt`, W&B group `exp7_breakthrough`):
+Then we ran 4 matched 6,000-step Pocket TTS runs (2 per A100, same `init_codec_s42.pt`, W&B group `exp7_breakthrough`):
 
-| Run | GPU | Idea | W&B Run |
+| Run | Across @ 1k | Across @ 2k | Across @ 4k | Within @ 6k | Across @ 6k | Gap @ 6k | STOI / SpkSim @ 6k | Mel @ 6k | W&B Run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | --- |
+| *Matched `exp5_wavlm_6k` (300M teacher, ref)* | *31.47%* | *26.60%* | *20.52%* | *15.81%* | *19.10%* | *3.29%* | *0.706 / 0.783* | *0.379* | [kwcydwiu](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/kwcydwiu) |
+| **`exp7_self_hubert_spk`** *(15.8M self-trained + SpkBranch)* | 23.50% | **22.42%** | **22.40%** | 14.47% | **22.50%** | 8.02% | **0.710** / 0.848 | **0.351** | [yhytkvjk](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/yhytkvjk) |
+| **`exp7_self_hubert_plain`** *(unmodified Pocket TTS!)* | **23.27%** | 22.91% | 22.67% | **14.40%** | 22.65% | 8.25% | 0.708 / **0.861** | 0.355 | [rg6fibh0](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/rg6fibh0) |
+| `exp7_maskonly_mfcc` *(direct masked-only, `clean=0`)* | 33.07% | 32.69% | 31.15% | 26.10% | 30.47% | **4.37%** | 0.705 / 0.792 | 0.385 | [ckn7blkb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ckn7blkb) |
+| `exp7_maskonly_iter2` *(direct masked-only, `clean=0`)* | 33.19% | 32.09% | 31.81% | 26.03% | 30.97% | 4.95% | 0.695 / 0.783 | 0.385 | [ds99t6hq](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ds99t6hq) |
+
+**What we learned in Exp 7:**
+1. **Huge win for our 29-min self-trained Mini-HuBERT on plain unmodified Pocket TTS:** `exp7_self_hubert_plain` hit **`14.40%` within-speaker ABX** — **beating 300M WavLM-Large (`15.81%`) by 1.4 pts**, while also beating WavLM-6k on STOI (`0.708` vs `0.706`), Mel (`0.355` vs `0.379`), and crushing it on voice cloning (**`SpkSim = 0.861`** vs `0.783`)!
+2. **One single bottleneck left:** Look at the gap between within-speaker (`14.40%`) and across-speaker (`22.65%`) ABX: **`8.25%`** (vs WavLM's `3.29%`). Mini-HuBERT already taught Pocket TTS sharper phoneme boundaries than WavLM-6k, but because it was trained on only 100h, its targets still carry speaker style.
+3. **Why direct masked-only (`clean_weight=0.0`) failed (`30.5%–31.0%`):** With no supervision on clean frames, the training-only 2-layer bidirectional head absorbed the phonetic prediction work while the causal encoder's clean `mu` reverted to plain reconstruction (`30.34%`).
+
+---
+
+### Experiment 8 (Running Live — 6,000 Steps) — Cross-Speaker Acoustic Ranking (`SpeechRankLoss`) & Leak-Free Joint Context
+
+Exp 8 tests **`SpeechRankLoss`** (`speech_rank.py` — zero extra parameters, zero clusters, mines cross-speaker frame triples `(anchor, same-speaker positive, different-speaker negative)` via per-clip CMVN log-Mel geometry and trains a cosine margin ranking loss directly on `mu`), both standalone and inside a leak-free joint architecture:
+
+```
+                   Raw audio
+                       │
+                       ▼
+                 SEANetEncoder (h_conv)
+                  /            \
+                 /              \
+       (clean h_conv)      (random span mask BEFORE causal Transformer — 0.0 leak)
+              │                  │
+              ▼                  ▼
+      Causal Transformer   Causal Transformer
+              │                  │
+              ▼                  ▼
+        Clean 32-D μ       Masked 32-D μ
+         /        \              │
+        ▼          ▼             ▼
+   VAE decoder  SpeechRank  2-layer Bidir Head
+        │       (acoustic)       │
+        ▼          │             ▼
+   Audio loss      │      Context prediction
+        │          │             │
+        └──────────┴─────────────┘
+                   │
+                   ▼
+              Joint loss
+```
+
+All 4 runs run on **plain unmodified Pocket TTS** (no speaker branch), reuse `init_codec_s42.pt`, follow the 500-step codec warmup → auto-calibrated `0.10×` grad-norm ratio ramp (steps 501–1000) → frozen `λ_rank` schedule, and log to W&B group `exp8_speech_rank`:
+
+| Run | GPU | Objective | W&B Run |
 | --- | :---: | --- | --- |
-| `exp7_maskonly_mfcc` | 0 | **100% Masked-Only (`clean_weight=0.0`)** on `CMVN-MFCC K=100` + bidir masked head + speaker branch (`λ=3.0`). | [ckn7blkb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ckn7blkb) |
-| `exp7_maskonly_iter2` | 0 | **100% Masked-Only (`clean_weight=0.0`)** on `Iter-2 K=256` + bidir masked head + speaker branch (`λ=3.0`) — tests breaking past the `24%` floor directly. | [ds99t6hq](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ds99t6hq) |
-| `exp7_self_hubert_plain` | 1 | **Self-Trained 15.8M Mini-HuBERT Distillation (`λ=25.0`, NO speaker branch):** Exact unmodified Pocket TTS architecture (100% identical to Run B WavLM!), replacing 300M WavLM-Large with our 29-min self-trained Mini-HuBERT. | [rg6fibh0](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/rg6fibh0) |
-| `exp7_self_hubert_spk` | 1 | **Self-Trained 15.8M Mini-HuBERT Distillation (`λ=25.0`) + Speaker Branch:** Combines our self-trained teacher with the dedicated decoder speaker branch. | [yhytkvjk](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/yhytkvjk) |
+| `exp8_rank_only` | 0 | **Codec + `SpeechRankLoss` alone** (zero extra params, zero clusters, zero teacher). | [gimmv6ti](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/gimmv6ti) |
+| `exp8_joint_rank_ctx_nce` | 0 | **Joint (100% cluster-free):** Codec + `SpeechRankLoss` + leak-free masked `h_conv` → 2-layer bidir head predicting `sg(μ)` via InfoNCE (`λ_ctx=0.5`). | [hwe1qkck](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/hwe1qkck) |
+| `exp8_joint_rank_ctx_mfcc` | 1 | **Joint (acoustic clusters):** Codec + `SpeechRankLoss` + leak-free masked `h_conv` → 2-layer bidir head predicting `CMVN-MFCC K=100` (`λ_ctx=1.0`). | [3f5l287w](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/3f5l287w) |
+| `exp8_self_hubert_plus_rank` | 1 | **Exp 7 Winner + `SpeechRankLoss`:** Plain Pocket TTS + 15.8M Mini-HuBERT (`λ=25.0`, `14.40%` within-ABX) + `SpeechRankLoss` directly attacking its `8.25%` speaker gap to beat 300M WavLM-6k (`19.10%`). | [2wn5gq0h](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/2wn5gq0h) |
 
 ---
 
 ## Repository Layout
 
-- `mimi_vae.py` — Pocket TTS 20.58M causal continuous VAE (+ optional decoder speaker branch).
-- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large distillation, CPC (`same`/`xbatch`/`mixed`), Voice-Shifted InfoNCE, and Masked EMA Prediction.
-- `data.py` — LibriSpeech + Libri-Light ABX downloader and deterministic step-indexed 4 s crop loader.
+- `mimi_vae.py` — Pocket TTS 20.58M causal continuous VAE (+ optional decoder speaker branch and leak-free `encode_masked_from_conv`).
+- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large & Mini-HuBERT distillation, CPC, Voice-Shifted InfoNCE, BEST-RQ, CMVN-MFCC & Iter-2 k-means, and leak-free Masked Context heads (`MaskedContextNCELoss`, `MaskedContextMFCCLoss`).
+- `speech_rank.py` — Zero-parameter cross-speaker acoustic ranking loss (`SpeechRankLoss`).
+- `train_mini_hubert.py` — Standalone 15.8M bidirectional Mini-HuBERT pretrained from scratch on `train-clean-100`.
+- `fit_cmvn_kmeans.py` / `fit_iter2_kmeans.py` — Offline k-means codebook builders for HuBERT Iter-1 and Iter-2.
+- `data.py` — LibriSpeech + Libri-Light ABX downloader and deterministic step-indexed 4 s crop loader (+ speaker IDs).
 - `checks.py` — Pre-training causality, CPC alignment/baseline, and shared-encoder gradient norm checks.
 - `eval_abx.py` — Vectorized cosine-DTW within/across-speaker ABX + STOI + WavLM-SV speaker similarity evaluator.
 - `train.py` — Controlled training loop with shared init, bf16, EMA, latent geometry diagnostics, and W&B logging.

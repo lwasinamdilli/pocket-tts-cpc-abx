@@ -56,16 +56,20 @@ def main():
         "--grid",
         type=str,
         default="4run",
-        choices=["3run", "4run", "cpc-fixes", "exp3-fixes", "exp4-clustering", "exp5-iter2", "exp6-scale", "exp7-breakthrough"],
+        choices=[
+            "3run",
+            "4run",
+            "cpc-fixes",
+            "exp3-fixes",
+            "exp4-clustering",
+            "exp5-iter2",
+            "exp6-scale",
+            "exp7-breakthrough",
+            "exp8-rank",
+        ],
         help=(
-            "3run: A+B on GPU0, C on GPU1. "
-            "4run: A+B on GPU0, C(0.1)+C(0.3) on GPU1. "
-            "cpc-fixes: 4 CPC fix ablations (exp2). "
-            "exp3-fixes: Voice-shift, De-mean+SpeakerBranch, Masked-EMA, combo (exp3). "
-            "exp4-clustering: Non-contrastive vshift, BEST-RQ, CMVN-MFCC k-means, combo (exp4). "
-            "exp5-iter2: Matched 6k WavLM + 3 teacher-free HuBERT Iter-2 runs (exp5). "
-            "exp6-scale: Scaled 20k WavLM vs Iter-2 (exp6). "
-            "exp7-breakthrough: 100% masked-only (MFCC & Iter2) + self-trained 15M Mini-HuBERT distillation (plain & +speaker-branch)."
+            "3run..exp7-breakthrough: previous grids. "
+            "exp8-rank: SpeechRankLoss alone, Joint Rank+Context(NCE), Joint Rank+Context(MFCC), Self-HuBERT+Rank."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -111,7 +115,79 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp7-breakthrough":
+    if args.grid == "exp8-rank":
+        km1_path = Path(args.kmeans_path)
+        mh_path = Path(args.mini_hubert_path)
+        assert mh_path.exists(), f"Missing self-trained Mini-HuBERT at {mh_path}"
+        jobs = [
+            {
+                "name": "exp8_rank_only",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "speech_rank",
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-target-ratio",
+                    "0.10",
+                ],
+            },
+            {
+                "name": "exp8_joint_rank_ctx_nce",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "rank_ctx_nce",
+                    "--lambda-ctx",
+                    "0.5",
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-target-ratio",
+                    "0.10",
+                ],
+            },
+            {
+                "name": "exp8_joint_rank_ctx_mfcc",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "rank_ctx_mfcc",
+                    "--lambda-ctx",
+                    "1.0",
+                    "--kmeans-path",
+                    str(km1_path),
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-target-ratio",
+                    "0.10",
+                ],
+            },
+            {
+                "name": "exp8_self_hubert_plus_rank",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "hubert_rank",
+                    "--lambda-wavlm",
+                    "25.0",
+                    "--mini-hubert-path",
+                    str(mh_path),
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-target-ratio",
+                    "0.10",
+                ],
+            },
+        ]
+    elif args.grid == "exp7-breakthrough":
         km1_path = Path(args.kmeans_path)
         km2_path = Path(args.iter2_kmeans_path)
         mh_path = Path(args.mini_hubert_path)
