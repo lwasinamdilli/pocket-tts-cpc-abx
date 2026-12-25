@@ -69,9 +69,9 @@ We tested a 2×2 matrix of targeted CPC fixes for 6,000 steps (same `init_codec_
 
 ---
 
-### Experiment 3 (Running Live) — Directly Attacking Speaker Entanglement & the Bottleneck Catch-22
+### Experiment 3 — Directly Attacking Speaker Entanglement & the Bottleneck Catch-22
 
-To attack all 3 remaining issues directly on the 32-D bottleneck **without any pretrained teacher**, we launched 4 runs (2 per A100, 6,000 steps, same `init_codec_s42.pt`, W&B group `exp3_new_fixes`):
+To attack all 3 remaining issues directly on the 32-D bottleneck **without any pretrained teacher**, we ran 4 experiments (2 per A100, 6,000 steps, same `init_codec_s42.pt`, W&B group `exp3_new_fixes`):
 
 | Run | Idea | W&B Run |
 | --- | --- | --- |
@@ -80,7 +80,21 @@ To attack all 3 remaining issues directly on the 32-D bottleneck **without any p
 | `exp3_masked_ema` | **Masked EMA Prediction (Mini-Data2Vec/HuBERT):** Zeros out contiguous 3–5 frame (240–400 ms) audio spans (~40% of clip) and predicts clean EMA `mu` at masked frames via in-batch InfoNCE. | [huz0qh1z](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/huz0qh1z) |
 | `exp3_combo_vshift_demean` | **Combo (#1 + #2):** Voice-shifted InfoNCE pushing speaker identity *out* of `mu` + dedicated decoder speaker branch keeping voice cloning intact. | [vny4t39r](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/vny4t39r) |
 
-*(Early step-1 sanity signal: unlike naive CPC's `-0.12` gradient conflict, `exp3_vshift`, `exp3_demean_spk`, and `exp3_combo_vshift_demean` all show **positive** gradient cosine alignment `+0.11` to `+0.14` with reconstruction — matching WavLM's `+0.17`!)*
+**Final Results across Steps 1k → 2k → 4k → 6k (`dev-clean`):**
+
+| Run | Across @ 1k | Across @ 2k | Across @ 4k | Across @ 6k | Speaker Gap @ 6k | Best STOI / SpkSim | Aux Acc | Eff. Rank |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| *Run B (WavLM, ref)* | *31.42%* | *26.90%* | *22.02%* | — | *3.98% (4k)* | *0.652 / 0.698* | — | *15.4* |
+| *Run A (none, ref)* | *40.67%* | *33.98%* | *30.34%* | — | *4.16% (4k)* | *0.651 / 0.684* | — | *12.0* |
+| `exp3_demean_spk` | 37.62% | 34.14% | **29.73%** | **31.41%** | **3.80%** | 0.747 / 0.803 | — | 15.2 |
+| `exp3_vshift` | **32.83%** | 32.63% | 32.52% | 32.26% | 4.46% | 0.750 / 0.815 | `96.8%` | 23.8 |
+| `exp3_combo_vshift_demean` | 34.39% | 33.85% | 32.58% | 32.99% | 4.37% | 0.721 / 0.763 | `98.3%` | 24.9 |
+| `exp3_masked_ema` | 37.80% | **31.78%** | 32.75% | 34.88% | 5.52% | **0.770 / 0.855** | `8.5%` | 14.7 |
+
+**What we learned across all 12 runs (Exp 1 → Exp 3):**
+1. **`exp3_demean_spk` was the cleanest teacher-free winner:** only teacher-free run to beat Run A at step 4k (`29.73%` vs `30.34%`) and kept the lowest speaker gap (`3.80%`) at strong voice cloning (`SpkSim = 0.803`, `STOI = 0.747`).
+2. **`exp3_vshift` jumped fast early (`32.8%` @ 1k, within 1.4 pts of WavLM) and never drifted back up (`32.26%` @ 6k),** but plateaued because in-batch InfoNCE negatives still hit `96.8%` accuracy by pushing individual frames into `23.8` orthogonal directions rather than clustering repeated phonemes together.
+3. **Every teacher-free contrastive objective hit a ~30% across-ABX wall vs. WavLM's `22.02%`.** Contrastive losses optimize *instance uniqueness* (making every 80 ms frame unique), while WavLM provides *shared phonetic clusters* across speakers. Breaking past ~30% without a pretrained teacher likely requires **non-contrastive voice invariance** (dropping InfoNCE negatives since VAE reconstruction already prevents collapse) and/or **discrete cluster targets** (HuBERT-style CMVN-MFCC k-means or BEST-RQ masked prediction).
 
 ---
 
