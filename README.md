@@ -7,6 +7,22 @@ An empirical research log testing whether simple, teacher-free self-supervised l
 
 ---
 
+## Progress Timeline: Where We Came From → What We Achieved
+
+Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same random initial weights (`init_codec_s42.pt`)**, **same LibriSpeech `train-clean-100` crops**, and **same held-out `dev-clean` ABX / STOI / Speaker-Sim evaluator**.
+
+| Stage | Best Teacher-Free Method | Best Across ABX (↓) | Within ABX (↓) | STOI / SpkSim | Key Discovery |
+| --- | --- | ---: | ---: | :---: | --- |
+| **Baseline (Run A)** | Codec + KL only (no aux loss) | `30.34%` *(4k)* | `26.18%` | `0.651 / 0.684` | Baseline phonetic structure from reconstruction alone. |
+| **Teacher Target (Run B)** | Frozen **WavLM-Large** (300M, 94k hrs) | **`22.02%`** *(4k)* | `18.04%` | `0.652 / 0.698` | Strong teacher target (**−8.3 pts** over Run A). |
+| **Exp 1 (Original Proposal)** | Naive same-clip CPC on 32-D `mu` | `36.97%` *(4k)* | `33.79%` | `0.649 / 0.658` | **Worse than doing nothing (+6.6 pts).** RoPE Transformer built a positional "clock" (`100%` fake CPC acc, `rank=25`). |
+| **Exp 2 (CPC Fixes)** | Pre-Transformer CPC + mixed negatives | `30.35%` *(4k)* | `25.34%` | `0.763 / 0.824` | Killed the clock cheat (`30%` honest acc, +6.6 pts recovery), but speaker identity crowded the 32-D bottleneck (`gap=5.7%`). |
+| **Exp 3 (Speaker/Mask Fixes)** | Separate Decoder Speaker Branch + Clip De-mean | `29.73%` *(4k)* | `25.94%` | `0.747 / 0.803` | First teacher-free run to beat Run A (`gap=3.8%`). Contrastive `vshift` stalled at `32.3%` due to instance-repulsion (`97%` acc). |
+| **Exp 4 (Clustering Breakthrough)** | **HuBERT Iter-1 (`CMVN-MFCC K=100`) + Speaker Branch** | **`23.97%`** *(6k)* (`24.50%` @ 4k) | **`17.93%`** | **`0.745 / 0.834`** | **Shattered the 30% wall!** Closed **~70% of the A → WavLM gap** and **matched WavLM on within-ABX (`17.93%`)** with **zero pretrained teacher**! |
+| **Exp 5 (Live Now)** | **HuBERT Iter-2 Self-Distillation (`K=256`)** vs. matched 6k WavLM | *running…* | *running…* | *running…* | Clustering our own Iter-1 `mu` (CMVN-normalized) to shrink the remaining `6.0% → ~3.5%` speaker gap and match WavLM! |
+
+---
+
 ## Experimental Setup (Held Fixed Across All Runs)
 
 - **Architecture (`mimi_vae.py`):** Exact Pocket TTS continuous VAE (`20.58M` params; `10.27M` encoder + `10.31M` decoder):
@@ -98,16 +114,37 @@ To attack all 3 remaining issues directly on the 32-D bottleneck **without any p
 
 ---
 
-### Experiment 4 (Running Live) — Breaking the 30% Wall via Clustering & Non-Contrastive Invariance
+### Experiment 4 — Breaking the 30% Wall via Clustering & Non-Contrastive Invariance
 
-All 4 runs use the dedicated decoder speaker branch (`--speaker-branch`) from Exp 3 so `mu` can focus purely on speaker-invariant speech content, 6,000 steps, same `init_codec_s42.pt`, W&B group `exp4_clustering`:
+All 4 runs used the dedicated decoder speaker branch (`--speaker-branch`) from Exp 3 so `mu` can focus purely on speaker-invariant speech content, 6,000 steps, same `init_codec_s42.pt`, W&B group `exp4_clustering`:
 
-| Run | Idea | Step-1 Grad Cos | W&B Run |
-| --- | --- | :---: | --- |
-| `exp4_vshift_cosine` | **Non-Contrastive Voice-Shift (`λ=5.0`):** Pure cosine pull `1 - cos(mu(orig), sg(ema_mu(shifted)))` with random `2–12` frame prefix offset and ZERO contrastive negatives (VAE reconstruction prevents collapse). | `+0.05` | [aqs3qsgy](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/aqs3qsgy) |
-| `exp4_best_rq` | **BEST-RQ (`K=512`):** Frozen random projection + random codebook on speaker-normalized (CMVN) 50 Hz log-Mel stacked 4× to 12.5 Hz; masked (`1.0×`) + clean (`0.5×`) cross-entropy on `mu`. | **`+0.30`** | [bq8s1ot0](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/bq8s1ot0) |
-| `exp4_cmvn_kmeans` | **HuBERT Iter-1 (`K=100`):** Offline k-means (`fit_kmeans.py`, perplexity `93.2/100` on 321k frames) on 39-D CMVN MFCCs (zero pretrained neural nets); masked (`1.0×`) + clean (`0.5×`) cross-entropy on `mu`. | `-0.02` | [pl1o6236](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/pl1o6236) |
-| `exp4_combo_kmeans_vshift` | **Combo (`cmvn_kmeans` + `vshift_cosine`):** HuBERT Iter-1 discrete clusters + non-contrastive voice-shift invariance + decoder speaker branch. | **`+0.17`** | [jmzg6be1](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/jmzg6be1) |
+| Run | Within @ 4k | Across @ 4k | Within @ 6k | Across @ 6k | Gap @ 6k | STOI / SpkSim @ 6k | Eff. Rank | W&B Run |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | --- |
+| *Run B (WavLM, ref)* | *18.04%* | *22.02%* | — | — | *3.98% (4k)* | *0.652 / 0.698* | *15.4* | [3n82mqm3](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/3n82mqm3) |
+| *Run A (none, ref)* | *26.18%* | *30.34%* | — | — | *4.16% (4k)* | *0.651 / 0.684* | *12.0* | [7c3qajfi](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/7c3qajfi) |
+| **`exp4_cmvn_kmeans` (HuBERT Iter-1)** | **18.48%** | **24.50%** | **17.93%** | **23.97%** | 6.04% | **0.745 / 0.834** | **15.4** | [pl1o6236](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/pl1o6236) |
+| `exp4_combo_kmeans_vshift` | 24.32% | 27.56% | 25.96% | 28.88% | **2.92%** | 0.739 / 0.820 | 5.3 | [jmzg6be1](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/jmzg6be1) |
+| `exp4_best_rq` (`K=512` random) | 24.92% | 28.26% | 25.01% | 28.24% | 3.23% | 0.739 / 0.805 | 9.4 | [bq8s1ot0](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/bq8s1ot0) |
+| `exp4_vshift_cosine` (`λ=5.0`) | 28.94% | 33.45% | 29.16% | 34.92% | 5.76% | 0.699 / 0.750 | 2.5 | [aqs3qsgy](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/aqs3qsgy) |
+
+**What we learned in Exp 4:**
+1. **`exp4_cmvn_kmeans` (zero pretrained teacher!) smashed through the 30% wall:** `24.50%` at 4k (`23.97%` at 6k, still falling!), closing ~70% of the A → WavLM gap and **matching WavLM on within-speaker ABX (`17.93%` vs `18.04%`)** with identical healthy latent rank (`15.35` vs `15.37`) and strong audio quality (`STOI 0.745`, `SpkSim 0.834`).
+2. **`exp4_best_rq`** also broke below 30% (`28.24%`) with a 15-line frozen random codebook and a tiny `3.23%` speaker gap.
+3. **`vshift_cosine` at `λ=5.0` was too strong** and collapsed effective rank (`15.4 → 2.5` solo, `15.4 → 5.3` in combo), **yet it cut the speaker gap in half (`6.04% → 2.92%`)**.
+4. **The only remaining gap to WavLM is the speaker gap (`6.04%` vs `3.98%`)**, because Iter-1 MFCC clusters still leak speaker acoustics.
+
+---
+
+### Experiment 5 (Running Live) — HuBERT Iteration-2 Self-Distillation vs. Matched 6k WavLM
+
+We fit a second-round k-means codebook (`fit_iter2_kmeans.py`, `K=256`, perplexity `231.2/256` on 321k frames) on **per-clip CMVN-normalized 32-D `mu`** extracted from our own teacher-free `exp4_cmvn_kmeans` checkpoint (`23.97%` ABX), and launched 4 matched 6,000-step runs (2 per A100, same `init_codec_s42.pt`, W&B group `exp5_iter2`):
+
+| Run | GPU | Idea | W&B Run |
+| --- | :---: | --- | --- |
+| `exp5_wavlm_6k` | 0 | **Matched 6k WavLM-Large baseline** (`λ=25`, identical 6k cosine schedule for exact apples-to-apples comparison). | [kwcydwiu](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/kwcydwiu) |
+| `exp5_iter2_km256` | 0 | **HuBERT Iter-2 (`K=256`):** Masked (`1.0×`) + clean (`0.5×`) cross-entropy on our own CMVN-normalized Iter-1 clusters + speaker branch. | [3b6zypg3](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/3b6zypg3) |
+| `exp5_iter2_km256_demean` | 1 | **HuBERT Iter-2 + Clip De-mean (`λ=0.5`):** Adds Exp-3-proven clip-mean penalty to shrink the speaker gap without hurting rank. | [9t0z45ag](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/9t0z45ag) |
+| `exp5_iter2_km256_vshift05` | 1 | **HuBERT Iter-2 + Gentle Voice-Shift (`λ=0.5`, 10× gentler):** Targets the `6.0% → 2.9%` speaker-gap drop without Exp 4's rank collapse. | [h3ji9pgk](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/h3ji9pgk) |
 
 ---
 

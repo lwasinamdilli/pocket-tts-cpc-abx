@@ -34,6 +34,7 @@ from losses import (
     BestRQLoss,
     CMVNMFCCKMeansLoss,
     CPCLoss,
+    Iter2KMeansLoss,
     MaskedEMAPredictionLoss,
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
@@ -192,6 +193,23 @@ def measure_encoder_grad_norms(
                 + args.lambda_vshift_cos * v_l
                 + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
             )
+        elif mode == "iter2_kmeans":
+            assert aux_module is not None
+            k_l, _ = aux_module.forward_with_metrics(mu, x_sub, model, use_amp=use_amp)
+            aux_loss = args.lambda_cluster * k_l
+        elif mode == "iter2_demean":
+            assert aux_module is not None
+            k_l, _ = aux_module.forward_with_metrics(mu, x_sub, model, use_amp=use_amp)
+            aux_loss = args.lambda_cluster * k_l + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
+        elif mode == "iter2_vshift":
+            assert isinstance(aux_module, nn.ModuleDict)
+            k_l, _ = aux_module["km"].forward_with_metrics(mu, x_sub, model, use_amp=use_amp)
+            v_l, _ = aux_module["vs"].forward_with_metrics(mu, x_sub, ema_model, use_amp=use_amp)
+            aux_loss = (
+                args.lambda_cluster * k_l
+                + args.lambda_vshift_cos * v_l
+                + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
+            )
         else:
             raise ValueError(f"Unknown mode={mode}")
 
@@ -259,6 +277,9 @@ def build_argparser() -> argparse.ArgumentParser:
             "best_rq",
             "cmvn_kmeans",
             "kmeans_vshift",
+            "iter2_kmeans",
+            "iter2_demean",
+            "iter2_vshift",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -312,6 +333,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-mask", type=float, default=0.2)
     p.add_argument("--lambda-cluster", type=float, default=1.0)
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
+    p.add_argument("--iter2-kmeans-path", type=str, default="/dev/shm/abx_data/iter2_kmeans256.pt")
 
     # Logging, eval & device
     p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -443,6 +465,24 @@ def main():
             centroids_path=args.kmeans_path,
             latent_dim=cfg.latent_dim,
             sample_rate=cfg.sample_rate,
+            frame_size=model.frame_size,
+        ).to(device)
+        vs = VoiceShiftCosineLoss(max_offset_frames=12, frame_size=model.frame_size).to(device)
+        aux_module = nn.ModuleDict({"km": km, "vs": vs})
+        aux_params = list(km.classifier.parameters())
+    elif args.mode in ("iter2_kmeans", "iter2_demean"):
+        set_seed(args.seed + 7007)
+        aux_module = Iter2KMeansLoss(
+            centroids_path=args.iter2_kmeans_path,
+            latent_dim=cfg.latent_dim,
+            frame_size=model.frame_size,
+        ).to(device)
+        aux_params = list(aux_module.classifier.parameters())
+    elif args.mode == "iter2_vshift":
+        set_seed(args.seed + 8008)
+        km = Iter2KMeansLoss(
+            centroids_path=args.iter2_kmeans_path,
+            latent_dim=cfg.latent_dim,
             frame_size=model.frame_size,
         ).to(device)
         vs = VoiceShiftCosineLoss(max_offset_frames=12, frame_size=model.frame_size).to(device)
@@ -714,6 +754,33 @@ def main():
                 if mb_i == 0:
                     aux_extra = k_m
             elif args.mode == "kmeans_vshift":
+                assert isinstance(aux_module, nn.ModuleDict)
+                l_km, k_m = aux_module["km"].forward_with_metrics(mu, wav, model, use_amp=use_amp)
+                l_vs, v_m = aux_module["vs"].forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)
+                l_dm = mu.mean(dim=1).pow(2).mean()
+                l_aux_raw = l_km
+                l_aux_weighted = (
+                    args.lambda_cluster * l_km
+                    + args.lambda_vshift_cos * l_vs
+                    + args.lambda_demean * l_dm
+                )
+                if mb_i == 0:
+                    aux_extra = {**k_m, **v_m, "demean_sq": round(float(l_dm.item()), 4)}
+            elif args.mode == "iter2_kmeans":
+                assert aux_module is not None
+                l_aux_raw, k_m = aux_module.forward_with_metrics(mu, wav, model, use_amp=use_amp)
+                l_aux_weighted = args.lambda_cluster * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = k_m
+            elif args.mode == "iter2_demean":
+                assert aux_module is not None
+                l_km, k_m = aux_module.forward_with_metrics(mu, wav, model, use_amp=use_amp)
+                l_dm = mu.mean(dim=1).pow(2).mean()
+                l_aux_raw = l_km
+                l_aux_weighted = args.lambda_cluster * l_km + args.lambda_demean * l_dm
+                if mb_i == 0:
+                    aux_extra = {**k_m, "demean_sq": round(float(l_dm.item()), 4)}
+            elif args.mode == "iter2_vshift":
                 assert isinstance(aux_module, nn.ModuleDict)
                 l_km, k_m = aux_module["km"].forward_with_metrics(mu, wav, model, use_amp=use_amp)
                 l_vs, v_m = aux_module["vs"].forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)

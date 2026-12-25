@@ -1021,3 +1021,104 @@ class CMVNMFCCKMeansLoss(nn.Module):
             "km_batch_codes": uniq,
         }
         return total, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 5: Teacher-Free HuBERT Iter-2 Self-Distillation (K-means on Iter-1 mu)
+# ---------------------------------------------------------------------------
+
+class Iter2KMeansLoss(nn.Module):
+    """Exp 5: HuBERT Iteration-2 discrete cluster prediction using our own Iter-1 encoder.
+
+    100% teacher-free (no external pretrained model):
+      - Loads frozen Iter-1 PocketMimiVAE encoder (trained via CMVN-MFCC k-means in Exp 4).
+      - Extracts CMVN-normalized 32-D mu -> nearest neighbor in K=256 Iter-2 centroids.
+      - Trains Linear(32 -> K) via cross-entropy on masked mu (1.0x) + clean mu (0.5x).
+    """
+
+    def __init__(
+        self,
+        centroids_path: str,
+        iter1_ckpt: str | None = None,
+        latent_dim: int = 32,
+        mask_prob: float = 0.40,
+        frame_size: int = 1920,
+    ):
+        super().__init__()
+        from mimi_vae import MimiVAEConfig, PocketMimiVAE
+
+        km_ckpt = torch.load(centroids_path, map_location="cpu", weights_only=False)
+        centroids = km_ckpt["centroids"].float()  # [K, 32]
+        self.num_clusters = centroids.shape[0]
+        self.mask_prob = mask_prob
+        self.frame_size = frame_size
+
+        t_path = iter1_ckpt or km_ckpt["iter1_ckpt"]
+        t_ckpt = torch.load(t_path, map_location="cpu", weights_only=False)
+        state_key = "ema_model" if "ema_model" in t_ckpt else "model"
+        has_spk = any(k.startswith("spk_proj.") for k in t_ckpt[state_key].keys())
+        cfg = MimiVAEConfig.pocket(use_speaker_branch=has_spk)
+        self.iter1_teacher = PocketMimiVAE(cfg)
+        self.iter1_teacher.load_state_dict(t_ckpt[state_key])
+        self.iter1_teacher.eval()
+        for p in self.iter1_teacher.parameters():
+            p.requires_grad_(False)
+
+        self.register_buffer("centroids", centroids)
+        self.register_buffer("c_norm", centroids.pow(2).sum(dim=-1))
+        self.classifier = nn.Linear(latent_dim, self.num_clusters)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.iter1_teacher.eval()
+        return self
+
+    @torch.no_grad()
+    def extract_targets(self, wav_24k: torch.Tensor, use_amp: bool = True) -> torch.Tensor:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and wav_24k.is_cuda):
+            mu_t, _ = self.iter1_teacher.encode_posterior(wav_24k)
+        mu_t = mu_t.float()  # [B, T, 32]
+        # Per-utterance CMVN strips residual constant speaker bias
+        mu_t = (mu_t - mu_t.mean(dim=1, keepdim=True)) / mu_t.std(dim=1, keepdim=True).clamp_min(1e-5)
+        c = self.centroids.to(mu_t.device)
+        cn = self.c_norm.to(mu_t.device)
+        dists = mu_t.pow(2).sum(dim=-1, keepdim=True) + cn[None, None, :] - 2.0 * (mu_t @ c.T)
+        return dists.argmin(dim=-1)  # [B, T]
+
+    def forward_with_metrics(
+        self,
+        mu_clean: torch.Tensor,
+        wav_24k: torch.Tensor,
+        online_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, _ = mu_clean.shape
+        device = wav_24k.device
+        L = wav_24k.shape[-1]
+
+        targets = self.extract_targets(wav_24k, use_amp=use_amp)  # [B, T]
+        mask = _sample_span_mask(B, T, device, mask_prob=self.mask_prob)
+        audio_mask = mask.repeat_interleave(self.frame_size, dim=1)[:, :L].unsqueeze(1)
+        wav_masked = wav_24k.masked_fill(audio_mask, 0.0)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+            mu_masked, _ = online_model.encode_posterior(wav_masked)
+        logits_masked = self.classifier(mu_masked.float())
+        logits_clean = self.classifier(mu_clean.float())
+
+        loss_mask = F.cross_entropy(logits_masked[mask], targets[mask])
+        loss_clean = F.cross_entropy(logits_clean.reshape(-1, self.num_clusters), targets.reshape(-1))
+        total = loss_mask + 0.5 * loss_clean
+
+        with torch.no_grad():
+            acc_mask = (logits_masked[mask].argmax(dim=-1) == targets[mask]).float().mean().item()
+            acc_clean = (logits_clean.argmax(dim=-1) == targets).float().mean().item()
+            uniq = int(targets.unique().numel())
+        metrics = {
+            "iter2_loss_mask": round(float(loss_mask.item()), 4),
+            "iter2_loss_clean": round(float(loss_clean.item()), 4),
+            "iter2_mask_acc": round(100.0 * acc_mask, 2),
+            "iter2_clean_acc": round(100.0 * acc_clean, 2),
+            "iter2_batch_codes": uniq,
+        }
+        return total, metrics
