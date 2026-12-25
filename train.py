@@ -334,6 +334,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-cluster", type=float, default=1.0)
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
     p.add_argument("--iter2-kmeans-path", type=str, default="/dev/shm/abx_data/iter2_kmeans256.pt")
+    p.add_argument("--bidir-mask-head", action="store_true", help="Training-only 2-layer bidirectional Transformer head for masked Iter-2 prediction")
 
     # Logging, eval & device
     p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -476,18 +477,20 @@ def main():
             centroids_path=args.iter2_kmeans_path,
             latent_dim=cfg.latent_dim,
             frame_size=model.frame_size,
+            bidir_mask_head=args.bidir_mask_head,
         ).to(device)
-        aux_params = list(aux_module.classifier.parameters())
+        aux_params = aux_module.trainable_parameters()
     elif args.mode == "iter2_vshift":
         set_seed(args.seed + 8008)
         km = Iter2KMeansLoss(
             centroids_path=args.iter2_kmeans_path,
             latent_dim=cfg.latent_dim,
             frame_size=model.frame_size,
+            bidir_mask_head=args.bidir_mask_head,
         ).to(device)
         vs = VoiceShiftCosineLoss(max_offset_frames=12, frame_size=model.frame_size).to(device)
         aux_module = nn.ModuleDict({"km": km, "vs": vs})
-        aux_params = list(km.classifier.parameters())
+        aux_params = km.trainable_parameters()
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 

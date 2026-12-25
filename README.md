@@ -20,6 +20,7 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 3 (Speaker/Mask Fixes)** | Separate Decoder Speaker Branch + Clip De-mean | `29.73%` *(4k)* | `25.94%` | `0.747 / 0.803` | First teacher-free run to beat Run A (`gap=3.8%`). Contrastive `vshift` stalled at `32.3%` due to instance-repulsion (`97%` acc). |
 | **Exp 4 (Clustering Breakthrough)** | **HuBERT Iter-1 (`CMVN-MFCC K=100`) + Speaker Branch** | `23.97%` *(6k)* (`24.50%` @ 4k) | `17.93%` | `0.745 / 0.834` | **Shattered the 30% wall!** Closed ~70% of the A → WavLM gap with **zero pretrained teacher**. |
 | **Exp 5 (Iter-2 vs. Matched 6k WavLM)** | **HuBERT Iter-2 (`K=256`) + Speaker Branch** | **`23.51%`** *(6k)* (`25.02%` @ 2k) | **`18.01%`** | **`0.771 / 0.848`** | **New best teacher-free ABX (`23.51%`) + massively beat matched WavLM-6k on STOI (`0.771` vs `0.706`), SpkSim (`0.848` vs `0.783`), and Mel (`0.337` vs `0.379`).** Matched WavLM-6k hit `19.10%` ABX (trading off audio quality). |
+| **Exp 6 (Live Now — 20k Scale)** | **Iter-2 (`λ=1`, `λ=3`, `λ=3` + Bidir Masked Head)** vs. **WavLM-20k** | *running…* | *running…* | *running…* | Scaling 3.3× to 20,000 steps + testing higher cluster weight (`λ=3`) & a training-only 2-layer bidirectional Transformer masked head (dropped at inference). |
 
 ---
 
@@ -150,6 +151,19 @@ We fit a second-round k-means codebook (`fit_iter2_kmeans.py`, `K=256`, perplexi
 1. **New best teacher-free tokenizer (`exp5_iter2_km256`):** Hit **`23.51%` across-ABX** (`18.01%` within-ABX), actually **beating matched WavLM-Large at step 2,000** (`25.02%` vs `26.60%`) and **massively beating WavLM-6k on every audio & voice-cloning metric at step 6,000**: STOI **`0.771`** vs `0.706`, SpkSim **`0.848`** vs `0.783`, Mel **`0.337`** vs `0.379`.
 2. **Clear Pareto trade-off exposed:** Matched WavLM-6k (`λ=25`) pulled ABX down to `19.10%` (4.4 pts ahead of Iter-2) by sacrificing `0.065` STOI and `0.065` SpkSim. Our Iter-2 ran at a much gentler `λ_cluster = 1.0`, AND our Iter-1 pseudo-labeler is a **2-layer causal** 20M encoder trained on 100h (vs WavLM-Large's **24-layer bidirectional** 300M model trained on 94k hours).
 3. **Why `demean` / `vshift05` didn't beat pure `iter2_km256`:** Both trimmed the speaker gap (`4.38%–4.73%` vs `5.49%`), but dragged within-ABX up by ~2 points (`19.8–20.3%` vs `18.0%`). Pure Iter-2 + `--speaker-branch` won cleanly on both ABX and audio quality.
+
+---
+
+### Experiment 6 (Running Live — 20,000 Steps) — Scaling + Stronger Cluster Weight + Training-Only Bidirectional Masked Head
+
+Scaling 3.3× to **20,000 steps** (~7–8 hrs; evals at `1k, 2k, 4k, 6k, 8k, 10k, 12k, 14k, 16k, 18k, 20k`, same `init_codec_s42.pt`, W&B group `exp6_scale_bidir`):
+
+| Run | GPU | Idea | W&B Run |
+| --- | :---: | --- | --- |
+| `exp6_wavlm_20k` | 0 | **Scaled WavLM-Large baseline (`20k` steps, `λ=25`)** — production-scale teacher ceiling. | [tqbfsklm](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/tqbfsklm) |
+| `exp6_iter2_lam1_20k` | 0 | **Scaled Exp 5 Winner (`20k` steps, `λ=1.0`):** Pure HuBERT Iter-2 (`K=256`) + speaker branch. | [luwt1fvs](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/luwt1fvs) |
+| `exp6_iter2_lam3_20k` | 1 | **Stronger Cluster Weight (`20k` steps, `λ=3.0`):** Uses our `+0.065` STOI/SpkSim buffer to push 32-D `mu` harder toward phonetic clusters. | [hdpwhmjw](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/hdpwhmjw) |
+| `exp6_iter2_bidir_lam3_20k` | 1 | **Training-Only Bidirectional Masked Head (`20k` steps, `λ=3.0`):** Adds a lightweight 2-layer bidirectional Transformer (`475K` params, dropped at inference!) on masked `mu_masked` so masked vowels get full left+right context while keeping the tokenizer 100% strictly causal at inference. | [2zdns37r](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/2zdns37r) |
 
 ---
 

@@ -56,14 +56,15 @@ def main():
         "--grid",
         type=str,
         default="4run",
-        choices=["3run", "4run", "cpc-fixes", "exp3-fixes", "exp4-clustering", "exp5-iter2"],
+        choices=["3run", "4run", "cpc-fixes", "exp3-fixes", "exp4-clustering", "exp5-iter2", "exp6-scale"],
         help=(
             "3run: A+B on GPU0, C on GPU1. "
             "4run: A+B on GPU0, C(0.1)+C(0.3) on GPU1. "
             "cpc-fixes: 4 CPC fix ablations (exp2). "
             "exp3-fixes: Voice-shift, De-mean+SpeakerBranch, Masked-EMA, combo (exp3). "
             "exp4-clustering: Non-contrastive vshift, BEST-RQ, CMVN-MFCC k-means, combo (exp4). "
-            "exp5-iter2: Matched 6k WavLM + 3 teacher-free HuBERT Iter-2 self-distillation runs (exp5)."
+            "exp5-iter2: Matched 6k WavLM + 3 teacher-free HuBERT Iter-2 runs (exp5). "
+            "exp6-scale: Scaled 20k WavLM vs Iter-2 (lam=1, lam=3, lam=3+bidir masked head)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -108,7 +109,62 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp5-iter2":
+    if args.grid == "exp6-scale":
+        km2_path = Path(args.iter2_kmeans_path)
+        assert km2_path.exists(), f"Missing Iter-2 codebook at {km2_path}"
+        jobs = [
+            {
+                "name": "exp6_wavlm_20k",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "wavlm",
+                    "--lambda-wavlm",
+                    str(args.lambda_wavlm),
+                ],
+            },
+            {
+                "name": "exp6_iter2_lam1_20k",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "iter2_kmeans",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "1.0",
+                    "--iter2-kmeans-path",
+                    str(km2_path),
+                ],
+            },
+            {
+                "name": "exp6_iter2_lam3_20k",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "iter2_kmeans",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "3.0",
+                    "--iter2-kmeans-path",
+                    str(km2_path),
+                ],
+            },
+            {
+                "name": "exp6_iter2_bidir_lam3_20k",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "iter2_kmeans",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "3.0",
+                    "--bidir-mask-head",
+                    "--iter2-kmeans-path",
+                    str(km2_path),
+                ],
+            },
+        ]
+    elif args.grid == "exp5-iter2":
         km2_path = Path(args.iter2_kmeans_path)
         if not km2_path.exists():
             subprocess.run(

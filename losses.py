@@ -1028,12 +1028,15 @@ class CMVNMFCCKMeansLoss(nn.Module):
 # ---------------------------------------------------------------------------
 
 class Iter2KMeansLoss(nn.Module):
-    """Exp 5: HuBERT Iteration-2 discrete cluster prediction using our own Iter-1 encoder.
+    """Exp 5/6: HuBERT Iteration-2 discrete cluster prediction using our own Iter-1 encoder.
 
     100% teacher-free (no external pretrained model):
       - Loads frozen Iter-1 PocketMimiVAE encoder (trained via CMVN-MFCC k-means in Exp 4).
       - Extracts CMVN-normalized 32-D mu -> nearest neighbor in K=256 Iter-2 centroids.
-      - Trains Linear(32 -> K) via cross-entropy on masked mu (1.0x) + clean mu (0.5x).
+      - Trains Linear(32 -> K) on clean mu (0.5x) so 32-D mu stays linearly phonetic.
+      - Trains masked mu (1.0x) via either the shared linear classifier or an optional
+        training-only 2-layer bidirectional Transformer head (`bidir_mask_head=True`,
+        dropped at inference so the tokenizer stays 100% strictly causal!).
     """
 
     def __init__(
@@ -1043,6 +1046,9 @@ class Iter2KMeansLoss(nn.Module):
         latent_dim: int = 32,
         mask_prob: float = 0.40,
         frame_size: int = 1920,
+        bidir_mask_head: bool = False,
+        bidir_dim: int = 128,
+        bidir_layers: int = 2,
     ):
         super().__init__()
         from mimi_vae import MimiVAEConfig, PocketMimiVAE
@@ -1052,6 +1058,7 @@ class Iter2KMeansLoss(nn.Module):
         self.num_clusters = centroids.shape[0]
         self.mask_prob = mask_prob
         self.frame_size = frame_size
+        self.bidir_mask_head = bidir_mask_head
 
         t_path = iter1_ckpt or km_ckpt["iter1_ckpt"]
         t_ckpt = torch.load(t_path, map_location="cpu", weights_only=False)
@@ -1067,6 +1074,38 @@ class Iter2KMeansLoss(nn.Module):
         self.register_buffer("centroids", centroids)
         self.register_buffer("c_norm", centroids.pow(2).sum(dim=-1))
         self.classifier = nn.Linear(latent_dim, self.num_clusters)
+
+        if bidir_mask_head:
+            enc_layer = nn.TransformerEncoderLayer(
+                d_model=bidir_dim,
+                nhead=4,
+                dim_feedforward=bidir_dim * 4,
+                dropout=0.0,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.bidir_in = nn.Linear(latent_dim, bidir_dim)
+            self.bidir_tr = nn.TransformerEncoder(enc_layer, num_layers=bidir_layers)
+            self.bidir_out = nn.Linear(bidir_dim, self.num_clusters)
+            # Learned positional embeddings for 4s (50-frame) crops
+            self.bidir_pos = nn.Parameter(torch.randn(1, 256, bidir_dim) * 0.02)
+        else:
+            self.bidir_in = None
+            self.bidir_tr = None
+            self.bidir_out = None
+            self.bidir_pos = None
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        params = list(self.classifier.parameters())
+        if self.bidir_mask_head:
+            assert self.bidir_in is not None and self.bidir_tr is not None
+            assert self.bidir_out is not None and self.bidir_pos is not None
+            params += list(self.bidir_in.parameters())
+            params += list(self.bidir_tr.parameters())
+            params += list(self.bidir_out.parameters())
+            params.append(self.bidir_pos)
+        return params
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -1103,7 +1142,17 @@ class Iter2KMeansLoss(nn.Module):
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
             mu_masked, _ = online_model.encode_posterior(wav_masked)
-        logits_masked = self.classifier(mu_masked.float())
+        mu_masked_f = mu_masked.float()
+
+        if self.bidir_mask_head:
+            assert self.bidir_in is not None and self.bidir_tr is not None
+            assert self.bidir_out is not None and self.bidir_pos is not None
+            h_bi = self.bidir_in(mu_masked_f) + self.bidir_pos[:, :T, :]
+            h_bi = self.bidir_tr(h_bi)
+            logits_masked = self.bidir_out(h_bi)
+        else:
+            logits_masked = self.classifier(mu_masked_f)
+
         logits_clean = self.classifier(mu_clean.float())
 
         loss_mask = F.cross_entropy(logits_masked[mask], targets[mask])
