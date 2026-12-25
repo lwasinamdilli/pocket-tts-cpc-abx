@@ -18,8 +18,8 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 1 (Original Proposal)** | Naive same-clip CPC on 32-D `mu` | `36.97%` *(4k)* | `33.79%` | `0.649 / 0.658` | **Worse than doing nothing (+6.6 pts).** RoPE Transformer built a positional "clock" (`100%` fake CPC acc, `rank=25`). |
 | **Exp 2 (CPC Fixes)** | Pre-Transformer CPC + mixed negatives | `30.35%` *(4k)* | `25.34%` | `0.763 / 0.824` | Killed the clock cheat (`30%` honest acc, +6.6 pts recovery), but speaker identity crowded the 32-D bottleneck (`gap=5.7%`). |
 | **Exp 3 (Speaker/Mask Fixes)** | Separate Decoder Speaker Branch + Clip De-mean | `29.73%` *(4k)* | `25.94%` | `0.747 / 0.803` | First teacher-free run to beat Run A (`gap=3.8%`). Contrastive `vshift` stalled at `32.3%` due to instance-repulsion (`97%` acc). |
-| **Exp 4 (Clustering Breakthrough)** | **HuBERT Iter-1 (`CMVN-MFCC K=100`) + Speaker Branch** | **`23.97%`** *(6k)* (`24.50%` @ 4k) | **`17.93%`** | **`0.745 / 0.834`** | **Shattered the 30% wall!** Closed **~70% of the A → WavLM gap** and **matched WavLM on within-ABX (`17.93%`)** with **zero pretrained teacher**! |
-| **Exp 5 (Live Now)** | **HuBERT Iter-2 Self-Distillation (`K=256`)** vs. matched 6k WavLM | *running…* | *running…* | *running…* | Clustering our own Iter-1 `mu` (CMVN-normalized) to shrink the remaining `6.0% → ~3.5%` speaker gap and match WavLM! |
+| **Exp 4 (Clustering Breakthrough)** | **HuBERT Iter-1 (`CMVN-MFCC K=100`) + Speaker Branch** | `23.97%` *(6k)* (`24.50%` @ 4k) | `17.93%` | `0.745 / 0.834` | **Shattered the 30% wall!** Closed ~70% of the A → WavLM gap with **zero pretrained teacher**. |
+| **Exp 5 (Iter-2 vs. Matched 6k WavLM)** | **HuBERT Iter-2 (`K=256`) + Speaker Branch** | **`23.51%`** *(6k)* (`25.02%` @ 2k) | **`18.01%`** | **`0.771 / 0.848`** | **New best teacher-free ABX (`23.51%`) + massively beat matched WavLM-6k on STOI (`0.771` vs `0.706`), SpkSim (`0.848` vs `0.783`), and Mel (`0.337` vs `0.379`).** Matched WavLM-6k hit `19.10%` ABX (trading off audio quality). |
 
 ---
 
@@ -135,16 +135,21 @@ All 4 runs used the dedicated decoder speaker branch (`--speaker-branch`) from E
 
 ---
 
-### Experiment 5 (Running Live) — HuBERT Iteration-2 Self-Distillation vs. Matched 6k WavLM
+### Experiment 5 — HuBERT Iteration-2 Self-Distillation vs. Matched 6k WavLM
 
-We fit a second-round k-means codebook (`fit_iter2_kmeans.py`, `K=256`, perplexity `231.2/256` on 321k frames) on **per-clip CMVN-normalized 32-D `mu`** extracted from our own teacher-free `exp4_cmvn_kmeans` checkpoint (`23.97%` ABX), and launched 4 matched 6,000-step runs (2 per A100, same `init_codec_s42.pt`, W&B group `exp5_iter2`):
+We fit a second-round k-means codebook (`fit_iter2_kmeans.py`, `K=256`, perplexity `231.2/256` on 321k frames) on **per-clip CMVN-normalized 32-D `mu`** extracted from our own teacher-free `exp4_cmvn_kmeans` checkpoint (`23.97%` ABX), and ran 4 matched 6,000-step runs (2 per A100, same `init_codec_s42.pt`, W&B group `exp5_iter2`):
 
-| Run | GPU | Idea | W&B Run |
-| --- | :---: | --- | --- |
-| `exp5_wavlm_6k` | 0 | **Matched 6k WavLM-Large baseline** (`λ=25`, identical 6k cosine schedule for exact apples-to-apples comparison). | [kwcydwiu](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/kwcydwiu) |
-| `exp5_iter2_km256` | 0 | **HuBERT Iter-2 (`K=256`):** Masked (`1.0×`) + clean (`0.5×`) cross-entropy on our own CMVN-normalized Iter-1 clusters + speaker branch. | [3b6zypg3](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/3b6zypg3) |
-| `exp5_iter2_km256_demean` | 1 | **HuBERT Iter-2 + Clip De-mean (`λ=0.5`):** Adds Exp-3-proven clip-mean penalty to shrink the speaker gap without hurting rank. | [9t0z45ag](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/9t0z45ag) |
-| `exp5_iter2_km256_vshift05` | 1 | **HuBERT Iter-2 + Gentle Voice-Shift (`λ=0.5`, 10× gentler):** Targets the `6.0% → 2.9%` speaker-gap drop without Exp 4's rank collapse. | [h3ji9pgk](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/h3ji9pgk) |
+| Run | Across @ 1k | Across @ 2k | Across @ 4k | Within @ 6k | Across @ 6k | Gap @ 6k | STOI / SpkSim @ 6k | Mel @ 6k | W&B Run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | --- |
+| **Matched `exp5_wavlm_6k`** *(300M teacher)* | 31.47% | 26.60% | **20.52%** | **15.81%** | **19.10%** | **3.29%** | 0.706 / 0.783 | 0.379 | [kwcydwiu](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/kwcydwiu) |
+| **`exp5_iter2_km256`** *(ZERO teacher)* | 31.57% | **25.02%** | 23.59% | **18.01%** | **23.51%** | 5.49% | **0.771 / 0.848** | **0.337** | [3b6zypg3](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/3b6zypg3) |
+| `exp5_iter2_km256_vshift05` *(ZERO teacher)* | 31.85% | 27.60% | 24.59% | 19.81% | 24.19% | 4.38% | 0.738 / 0.812 | 0.359 | [h3ji9pgk](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/h3ji9pgk) |
+| `exp5_iter2_km256_demean` *(ZERO teacher)* | **30.48%** | 27.50% | 25.52% | 20.31% | 25.04% | 4.73% | 0.724 / 0.828 | 0.366 | [9t0z45ag](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/9t0z45ag) |
+
+**What we learned in Exp 5:**
+1. **New best teacher-free tokenizer (`exp5_iter2_km256`):** Hit **`23.51%` across-ABX** (`18.01%` within-ABX), actually **beating matched WavLM-Large at step 2,000** (`25.02%` vs `26.60%`) and **massively beating WavLM-6k on every audio & voice-cloning metric at step 6,000**: STOI **`0.771`** vs `0.706`, SpkSim **`0.848`** vs `0.783`, Mel **`0.337`** vs `0.379`.
+2. **Clear Pareto trade-off exposed:** Matched WavLM-6k (`λ=25`) pulled ABX down to `19.10%` (4.4 pts ahead of Iter-2) by sacrificing `0.065` STOI and `0.065` SpkSim. Our Iter-2 ran at a much gentler `λ_cluster = 1.0`, AND our Iter-1 pseudo-labeler is a **2-layer causal** 20M encoder trained on 100h (vs WavLM-Large's **24-layer bidirectional** 300M model trained on 94k hours).
+3. **Why `demean` / `vshift05` didn't beat pure `iter2_km256`:** Both trimmed the speaker gap (`4.38%–4.73%` vs `5.49%`), but dragged within-ABX up by ~2 points (`19.8–20.3%` vs `18.0%`). Pure Iter-2 + `--speaker-branch` won cleanly on both ABX and audio quality.
 
 ---
 
