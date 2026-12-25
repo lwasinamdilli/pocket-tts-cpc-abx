@@ -1,0 +1,696 @@
+"""Codec losses, Multi-Scale STFT Discriminator, WavLM distillation (Run B), and CPC (Run C).
+
+References:
+- Multi-Scale STFT Discriminator & Multi-Scale Mel loss:
+    Audiocraft / EnCodec (config/solver/compression/default.yaml, msstftd.py)
+- WavLM distillation (Run B):
+    Moshi (arXiv:2410.00037 Sec 3.3.2) & CALM (arXiv:2509.06926 Sec 5.1, Tab 13)
+- CPC loss (Run C):
+    Exact specification from README (4).md (GRU(32, 128), 2 linear heads, cosine / 0.1).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.utils.parametrizations import weight_norm
+
+
+# ---------------------------------------------------------------------------
+# Multi-Scale STFT Discriminator (Audiocraft / EnCodec / Moshi exact spec)
+# ---------------------------------------------------------------------------
+
+def _get_2d_padding(kernel_size: tuple[int, int], dilation: tuple[int, int] = (1, 1)):
+    return (
+        ((kernel_size[0] - 1) * dilation[0]) // 2,
+        ((kernel_size[1] - 1) * dilation[1]) // 2,
+    )
+
+
+class DiscriminatorSTFT(nn.Module):
+    def __init__(
+        self,
+        filters: int = 32,
+        n_fft: int = 1024,
+        hop_length: int = 256,
+        win_length: int = 1024,
+        kernel_size: tuple[int, int] = (3, 9),
+        dilations: Sequence[int] = (1, 2, 4),
+        stride: tuple[int, int] = (1, 2),
+        negative_slope: float = 0.3,
+    ):
+        super().__init__()
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.win_length = win_length
+        self.register_buffer("window", torch.hann_window(win_length), persistent=False)
+        self.act = nn.LeakyReLU(negative_slope=negative_slope)
+
+        convs: list[nn.Module] = [
+            weight_norm(
+                nn.Conv2d(2, filters, kernel_size=kernel_size, padding=_get_2d_padding(kernel_size))
+            )
+        ]
+        for dil in dilations:
+            convs.append(
+                weight_norm(
+                    nn.Conv2d(
+                        filters,
+                        filters,
+                        kernel_size=kernel_size,
+                        stride=stride,
+                        dilation=(dil, 1),
+                        padding=_get_2d_padding(kernel_size, (dil, 1)),
+                    )
+                )
+            )
+        k_sq = (kernel_size[0], kernel_size[0])
+        convs.append(
+            weight_norm(nn.Conv2d(filters, filters, kernel_size=k_sq, padding=_get_2d_padding(k_sq)))
+        )
+        self.convs = nn.ModuleList(convs)
+        self.conv_post = weight_norm(
+            nn.Conv2d(filters, 1, kernel_size=k_sq, padding=_get_2d_padding(k_sq))
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        # x: [B, 1, L] -> STFT in float32 for numerical stability, convs follow autocast dtype
+        x_flat = x.squeeze(1).float()
+        spec = torch.stft(
+            x_flat,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=self.window.to(device=x.device, dtype=torch.float32),
+            center=False,
+            normalized=True,
+            return_complex=True,
+        )  # [B, F, T]
+        # Stack real & imag as channels, transpose to [B, 2, T, F] matching Audiocraft
+        z = torch.stack((spec.real, spec.imag), dim=1).transpose(2, 3).contiguous()
+        fmap: list[torch.Tensor] = []
+        for layer in self.convs:
+            z = self.act(layer(z))
+            fmap.append(z)
+        logits = self.conv_post(z)
+        return logits.float(), fmap
+
+
+class MultiScaleSTFTDiscriminator(nn.Module):
+    """Exact Audiocraft MS-STFT discriminator (n_ffts=[1024, 2048, 512, 256, 128])."""
+
+    def __init__(
+        self,
+        filters: int = 32,
+        n_ffts: Sequence[int] = (1024, 2048, 512, 256, 128),
+        hop_lengths: Sequence[int] = (256, 512, 128, 64, 32),
+        win_lengths: Sequence[int] = (1024, 2048, 512, 256, 128),
+    ):
+        super().__init__()
+        self.discriminators = nn.ModuleList(
+            [
+                DiscriminatorSTFT(
+                    filters=filters, n_fft=nf, hop_length=hl, win_length=wl
+                )
+                for nf, hl, wl in zip(n_ffts, hop_lengths, win_lengths)
+            ]
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[list[torch.Tensor], list[list[torch.Tensor]]]:
+        logits, fmaps = [], []
+        for disc in self.discriminators:
+            l, fm = disc(x)
+            logits.append(l)
+            fmaps.append(fm)
+        return logits, fmaps
+
+
+def hinge_disc_loss(
+    real_logits: list[torch.Tensor], fake_logits: list[torch.Tensor]
+) -> torch.Tensor:
+    losses = [
+        (F.relu(1.0 - r).mean() + F.relu(1.0 + f).mean())
+        for r, f in zip(real_logits, fake_logits)
+    ]
+    return torch.stack(losses).mean()
+
+
+def hinge_gen_loss(fake_logits: list[torch.Tensor]) -> torch.Tensor:
+    return torch.stack([F.relu(1.0 - f).mean() for f in fake_logits]).mean()
+
+
+def feature_matching_loss(
+    real_fmaps: list[list[torch.Tensor]], fake_fmaps: list[list[torch.Tensor]]
+) -> torch.Tensor:
+    """Normalized L1 feature matching loss (Audiocraft / EnCodec style)."""
+    total = 0.0
+    count = 0
+    for r_fm, f_fm in zip(real_fmaps, fake_fmaps):
+        for r, f in zip(r_fm, f_fm):
+            r_det = r.detach()
+            denom = r_det.abs().mean().clamp_min(1e-6)
+            total = total + (r_det - f).abs().mean() / denom
+            count += 1
+    return total / max(count, 1)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Scale Mel Spectrogram Reconstruction Loss (pure PyTorch, no torchaudio)
+# ---------------------------------------------------------------------------
+
+def _hz_to_mel(hz: torch.Tensor) -> torch.Tensor:
+    return 2595.0 * torch.log10(1.0 + hz / 700.0)
+
+
+def _mel_to_hz(mel: torch.Tensor) -> torch.Tensor:
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def build_mel_filterbank(
+    sample_rate: int, n_fft: int, n_mels: int, f_min: float = 64.0, f_max: float | None = None
+) -> torch.Tensor:
+    """Slaney-area-normalized triangular mel filterbank [n_fft // 2 + 1, n_mels]."""
+    f_max = f_max or (sample_rate / 2.0)
+    n_freqs = n_fft // 2 + 1
+    all_freqs = torch.linspace(0.0, sample_rate / 2.0, n_freqs)
+    m_min = _hz_to_mel(torch.tensor(f_min))
+    m_max = _hz_to_mel(torch.tensor(f_max))
+    m_pts = torch.linspace(m_min.item(), m_max.item(), n_mels + 2)
+    f_pts = _mel_to_hz(m_pts)
+
+    f_diff = f_pts[1:] - f_pts[:-1]
+    slopes = f_pts[None, :] - all_freqs[:, None]  # [n_freqs, n_mels + 2]
+    down_slopes = (-slopes[:, :-2]) / f_diff[:-1].clamp_min(1e-8)
+    up_slopes = slopes[:, 2:] / f_diff[1:].clamp_min(1e-8)
+    fb = torch.clamp(torch.minimum(down_slopes, up_slopes), min=0.0)
+    # Slaney normalization
+    enorm = 2.0 / (f_pts[2 : n_mels + 2] - f_pts[:n_mels]).clamp_min(1e-8)
+    fb = fb * enorm[None, :]
+    return fb
+
+
+class MultiScaleMelLoss(nn.Module):
+    """Multi-scale mel spectrogram L1 + log-L1 loss (Audiocraft msspec range 6..10)."""
+
+    def __init__(
+        self,
+        sample_rate: int = 24000,
+        n_ffts: Sequence[int] = (64, 128, 256, 512, 1024),
+        n_mels: int = 64,
+        f_min: float = 64.0,
+        floor_level: float = 1e-5,
+    ):
+        super().__init__()
+        self.n_ffts = list(n_ffts)
+        self.floor_level = floor_level
+        for i, nf in enumerate(self.n_ffts):
+            self.register_buffer(f"win_{i}", torch.hann_window(nf), persistent=False)
+            fb = build_mel_filterbank(sample_rate, nf, min(n_mels, nf // 2), f_min=f_min)
+            self.register_buffer(f"fb_{i}", fb, persistent=False)
+
+    def _mel(self, x: torch.Tensor, idx: int) -> torch.Tensor:
+        nf = self.n_ffts[idx]
+        hop = nf // 4
+        win = getattr(self, f"win_{idx}").to(device=x.device, dtype=torch.float32)
+        fb = getattr(self, f"fb_{idx}").to(device=x.device, dtype=torch.float32)
+        spec = torch.stft(
+            x.squeeze(1).float(),
+            n_fft=nf,
+            hop_length=hop,
+            win_length=nf,
+            window=win,
+            center=True,
+            normalized=True,
+            return_complex=True,
+        )
+        mag = spec.abs()  # [B, F, T]
+        return torch.einsum("bft,fm->bmt", mag, fb)
+
+    def forward(self, x: torch.Tensor, x_hat: torch.Tensor) -> torch.Tensor:
+        losses = []
+        for idx in range(len(self.n_ffts)):
+            m_real = self._mel(x, idx)
+            m_fake = self._mel(x_hat, idx)
+            l1 = (m_real - m_fake).abs().mean()
+            log_l1 = (
+                torch.log(m_real.clamp_min(self.floor_level))
+                - torch.log(m_fake.clamp_min(self.floor_level))
+            ).abs().mean()
+            losses.append(l1 + log_l1)
+        return torch.stack(losses).mean()
+
+
+# ---------------------------------------------------------------------------
+# Run C: Contrastive Predictive Coding (CPC) — verbatim from README (4).md
+# ---------------------------------------------------------------------------
+
+class CPCLoss(nn.Module):
+    """Causal GRU CPC loss on latent sequence [B, T, D] (Run C & fix ablations).
+
+    Supports three negative sampling modes (`neg_mode`):
+      - 'same':   all T frames in the same clip (original README (4).md formulation)
+      - 'xbatch': 1 positive + all (B-1)*T frames from OTHER clips in the batch
+                  (eliminates same-clip false negatives on repeated phones)
+      - 'mixed':  all B*T frames across the entire batch (same-clip + cross-clip;
+                  blocks speaker-ID shortcuts while diluting same-clip false negatives)
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        hidden_dim: int = 128,
+        num_steps: int = 2,
+        temperature: float = 0.1,
+        neg_mode: str = "same",
+    ):
+        super().__init__()
+        assert neg_mode in ("same", "xbatch", "mixed"), f"Unsupported neg_mode={neg_mode}"
+        self.num_steps = num_steps
+        self.temperature = temperature
+        self.neg_mode = neg_mode
+        self.gru = nn.GRU(latent_dim, hidden_dim, batch_first=True)
+        self.heads = nn.ModuleList([nn.Linear(hidden_dim, latent_dim) for _ in range(num_steps)])
+
+    def forward_with_metrics(self, z: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+        batch, frames, dim = z.shape
+        context, _ = self.gru(z)
+        candidates = F.normalize(z, dim=-1)  # [B, T, D]
+        losses = []
+        metrics: dict[str, float] = {}
+
+        if self.neg_mode == "same":
+            n_choices = frames
+            for k, head in enumerate(self.heads, start=1):
+                query = F.normalize(head(context[:, :-k]), dim=-1)
+                logits = (query @ candidates.transpose(1, 2)) / self.temperature
+                labels = torch.arange(k, frames, device=z.device)
+                flat_logits = logits.flatten(0, 1)
+                flat_labels = labels.repeat(batch)
+                loss_k = F.cross_entropy(flat_logits, flat_labels)
+                losses.append(loss_k)
+                with torch.no_grad():
+                    acc_k = (flat_logits.argmax(dim=-1) == flat_labels).float().mean().item()
+                    metrics[f"cpc_loss_k{k}"] = round(float(loss_k.item()), 4)
+                    metrics[f"cpc_acc_k{k}"] = round(100.0 * acc_k, 2)
+
+        elif self.neg_mode == "xbatch":
+            assert batch >= 2, "xbatch negative mode requires batch_size >= 2"
+            n_choices = 1 + (batch - 1) * frames
+            # Mask picking all b' != b for each batch item b: [B, B-1]
+            all_idx = torch.arange(batch, device=z.device)
+            other_idx = torch.stack([all_idx[all_idx != b] for b in range(batch)], dim=0)
+            # neg_cands: [B, (B-1)*T, D]
+            neg_cands = candidates[other_idx].reshape(batch, (batch - 1) * frames, dim)
+            for k, head in enumerate(self.heads, start=1):
+                query = F.normalize(head(context[:, :-k]), dim=-1)  # [B, T-k, D]
+                pos_cand = candidates[:, k:]  # [B, T-k, D]
+                pos_logit = (query * pos_cand).sum(dim=-1, keepdim=True) / self.temperature  # [B, T-k, 1]
+                neg_logits = (query @ neg_cands.transpose(1, 2)) / self.temperature  # [B, T-k, (B-1)*T]
+                logits = torch.cat([pos_logit, neg_logits], dim=-1)  # [B, T-k, 1 + (B-1)*T]
+                flat_logits = logits.flatten(0, 1)
+                flat_labels = torch.zeros(flat_logits.shape[0], dtype=torch.long, device=z.device)
+                loss_k = F.cross_entropy(flat_logits, flat_labels)
+                losses.append(loss_k)
+                with torch.no_grad():
+                    acc_k = (flat_logits.argmax(dim=-1) == flat_labels).float().mean().item()
+                    metrics[f"cpc_loss_k{k}"] = round(float(loss_k.item()), 4)
+                    metrics[f"cpc_acc_k{k}"] = round(100.0 * acc_k, 2)
+
+        else:  # mixed: all B*T frames in the batch
+            n_choices = batch * frames
+            flat_cands = candidates.reshape(batch * frames, dim)  # [B*T, D]
+            b_offsets = (torch.arange(batch, device=z.device) * frames)[:, None]  # [B, 1]
+            for k, head in enumerate(self.heads, start=1):
+                query = F.normalize(head(context[:, :-k]), dim=-1)  # [B, T-k, D]
+                flat_q = query.reshape(-1, dim)  # [B*(T-k), D]
+                flat_logits = (flat_q @ flat_cands.T) / self.temperature  # [B*(T-k), B*T]
+                t_targets = torch.arange(k, frames, device=z.device)[None, :]  # [1, T-k]
+                flat_labels = (b_offsets + t_targets).reshape(-1)
+                loss_k = F.cross_entropy(flat_logits, flat_labels)
+                losses.append(loss_k)
+                with torch.no_grad():
+                    acc_k = (flat_logits.argmax(dim=-1) == flat_labels).float().mean().item()
+                    metrics[f"cpc_loss_k{k}"] = round(float(loss_k.item()), 4)
+                    metrics[f"cpc_acc_k{k}"] = round(100.0 * acc_k, 2)
+
+        total = torch.stack(losses).mean()
+        metrics["cpc_mi_nats"] = round(math.log(n_choices) - float(total.item()), 4)
+        return total, metrics
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        loss, _ = self.forward_with_metrics(z)
+        return loss
+
+
+# ---------------------------------------------------------------------------
+# Run B: WavLM Distillation Loss (Moshi Sec 3.3.2 & CALM Sec 5.1)
+# ---------------------------------------------------------------------------
+
+def _resample_24k_to_16k_fft(wav_24k: torch.Tensor) -> torch.Tensor:
+    """Fast GPU resampling from 24 kHz -> 16 kHz (exact 2/3 ratio via rFFT)."""
+    # wav_24k: [B, L] where L is multiple of 3 (e.g. 96000 -> 64000)
+    B, L = wav_24k.shape
+    target_len = (L * 2) // 3
+    x = wav_24k.float()
+    X = torch.fft.rfft(x, dim=-1)
+    n_bins = target_len // 2 + 1
+    Y = X[..., :n_bins] * (target_len / L)
+    return torch.fft.irfft(Y, n=target_len, dim=-1)
+
+
+class WavLMDistillLoss(nn.Module):
+    """Frozen WavLM-Large cosine distillation loss onto the full 32-D latent mean (Run B).
+
+    Follows Moshi Sec 3.3.2 & CALM Sec 5.1:
+      - Downsample 24 kHz audio -> 16 kHz
+      - Extract 50 Hz, 1024-D features from frozen microsoft/wavlm-large
+      - Non-causal average pooling (kernel_size=8, stride=4) -> 12.5 Hz
+      - Trainable Linear(32 -> 1024) on posterior mean mu
+      - Cosine distance: (1 - cos_sim(proj(mu), target)).mean()
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        model_name: str = "microsoft/wavlm-large",
+        layer: int = -1,
+        cache_dir: str | None = None,
+    ):
+        super().__init__()
+        from transformers import WavLMModel
+
+        self.layer = layer
+        self.teacher = WavLMModel.from_pretrained(model_name, cache_dir=cache_dir)
+        self.teacher.eval()
+        for p in self.teacher.parameters():
+            p.requires_grad_(False)
+
+        teacher_dim = self.teacher.config.hidden_size
+        self.proj = nn.Linear(latent_dim, teacher_dim)
+
+    def train(self, mode: bool = True):
+        # Always keep frozen teacher in eval mode
+        super().train(mode)
+        self.teacher.eval()
+        return self
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return list(self.proj.parameters())
+
+    @torch.no_grad()
+    def extract_target(self, wav_24k: torch.Tensor, target_frames: int) -> torch.Tensor:
+        # wav_24k: [B, 1, L]
+        wav_16k = _resample_24k_to_16k_fft(wav_24k.squeeze(1))
+        # WavLM standard input normalization (zero-mean unit-var per utterance)
+        mean = wav_16k.mean(dim=-1, keepdim=True)
+        var = wav_16k.var(dim=-1, keepdim=True, unbiased=False)
+        wav_16k = (wav_16k - mean) / torch.sqrt(var + 1e-7)
+
+        use_amp = wav_16k.is_cuda
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            out = self.teacher(
+                wav_16k, output_hidden_states=(self.layer != -1), return_dict=True
+            )
+            if self.layer == -1:
+                feats = out.last_hidden_state  # [B, T_50, 1024]
+            else:
+                feats = out.hidden_states[self.layer]
+
+        # Non-causal average pooling: kernel=8, stride=4 (50 Hz -> 12.5 Hz)
+        # Pad symmetrically by 2 on each side so ~200 frames -> 50 frames
+        feats_t = feats.float().transpose(1, 2)  # [B, 1024, T_50]
+        needed_in = (target_frames - 1) * 4 + 8
+        total_pad = max(0, needed_in - feats_t.shape[-1])
+        pad_left = total_pad // 2
+        pad_right = total_pad - pad_left
+        if total_pad > 0:
+            feats_t = F.pad(feats_t, (pad_left, pad_right), mode="replicate")
+        pooled = F.avg_pool1d(feats_t, kernel_size=8, stride=4)  # [B, 1024, >=target_frames]
+        pooled = pooled[..., :target_frames].transpose(1, 2).contiguous()  # [B, T, 1024]
+        return pooled
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        target = self.extract_target(wav_24k, target_frames=mu.shape[1])
+        pred = self.proj(mu)
+        cos = F.cosine_similarity(pred, target, dim=-1)
+        return (1.0 - cos).mean()
+
+
+# ---------------------------------------------------------------------------
+# Exp 3 Fix #1: Teacher-Free Voice-Shifted Consistency (Pitch + Formant + EQ)
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def _phase_vocoder_stretch_1d(
+    wav_1d: torch.Tensor, target_len: int, n_fft: int = 1024, hop: int = 256
+) -> torch.Tensor:
+    """Fast GPU phase-vocoder time stretch of a 1D waveform to exact target_len."""
+    device = wav_1d.device
+    win = torch.hann_window(n_fft, device=device, dtype=torch.float32)
+    spec = torch.stft(
+        wav_1d.float(),
+        n_fft=n_fft,
+        hop_length=hop,
+        win_length=n_fft,
+        window=win,
+        center=True,
+        return_complex=True,
+    )  # [F, T_in]
+    n_freq, t_in = spec.shape
+    if t_in < 2:
+        return F.interpolate(
+            wav_1d.view(1, 1, -1), size=target_len, mode="linear", align_corners=False
+        ).view(-1)
+
+    t_out = max(2, int(round(t_in * (target_len / max(wav_1d.shape[-1], 1)))))
+    time_steps = torch.linspace(0.0, t_in - 1.0001, t_out, device=device, dtype=torch.float32)
+    idx0 = time_steps.long().clamp(0, t_in - 2)
+    frac = (time_steps - idx0.float()).unsqueeze(0)  # [1, t_out]
+
+    mag = spec.abs()
+    angle = spec.angle()
+    # Expected phase advance per hop
+    omega = 2.0 * math.pi * hop * torch.arange(n_freq, device=device, dtype=torch.float32) / n_fft
+
+    dphi = angle[:, 1:] - angle[:, :-1] - omega.unsqueeze(1)
+    dphi = dphi - 2.0 * math.pi * torch.round(dphi / (2.0 * math.pi))
+    phase_inc = dphi + omega.unsqueeze(1)  # [F, t_in - 1]
+
+    mag_out = (1.0 - frac) * mag[:, idx0] + frac * mag[:, idx0 + 1]
+    inc_out = phase_inc[:, idx0]
+    phase_acc = torch.cumsum(inc_out, dim=1)
+    phase_acc = phase_acc - phase_acc[:, :1] + angle[:, :1]
+
+    spec_out = torch.polar(mag_out, phase_acc)
+    out = torch.istft(
+        spec_out,
+        n_fft=n_fft,
+        hop_length=hop,
+        win_length=n_fft,
+        window=win,
+        center=True,
+        length=target_len,
+    )
+    return out
+
+
+@torch.no_grad()
+def voice_shift_batch(wav_24k: torch.Tensor) -> torch.Tensor:
+    """Create time-aligned 'fake second speaker' copies via pitch+formant shift + spectral EQ tilt.
+
+    Preserves exact millisecond phonetic timing so frame t matches frame t of wav_24k.
+    """
+    B, C, L = wav_24k.shape
+    device = wav_24k.device
+    shifted = []
+    for b in range(B):
+        # Shift pitch & formants noticeably up (+10..28%) or down (-10..22%)
+        if torch.rand((), device=device).item() < 0.5:
+            alpha = 0.78 + 0.12 * torch.rand((), device=device).item()
+        else:
+            alpha = 1.10 + 0.18 * torch.rand((), device=device).item()
+
+        x = wav_24k[b, 0].float()
+        # 1) Resample by 1/alpha -> shifts BOTH pitch & formants by alpha
+        l_res = max(2048, int(round(L / alpha)))
+        x_res = F.interpolate(
+            x.view(1, 1, L), size=l_res, mode="linear", align_corners=False
+        ).view(-1)
+        # 2) Phase-vocoder stretch back to exact length L -> restores exact timing!
+        y = _phase_vocoder_stretch_1d(x_res, target_len=L)
+
+        # 3) Random spectral tilt (-6..+6 dB across spectrum) to alter voice/mic timbre
+        Y = torch.fft.rfft(y)
+        tilt_db = -6.0 + 12.0 * torch.rand((), device=device).item()
+        freqs = torch.linspace(0.0, 1.0, Y.shape[-1], device=device)
+        eq = torch.pow(10.0, (tilt_db * (freqs - 0.5)) / 20.0)
+        y = torch.fft.irfft(Y * eq, n=L)
+
+        # Match RMS roughly and clamp
+        rms_in = x.pow(2).mean().sqrt().clamp_min(1e-4)
+        rms_out = y.pow(2).mean().sqrt().clamp_min(1e-4)
+        gain = 0.8 + 0.4 * torch.rand((), device=device).item()
+        y = (y * (rms_in / rms_out) * gain).clamp(-1.0, 1.0)
+        shifted.append(y)
+
+    return torch.stack(shifted, dim=0).unsqueeze(1)  # [B, 1, L]
+
+
+class VoiceShiftContrastiveLoss(nn.Module):
+    """Exp 3 Fix #1: Teacher-free cross-voice InfoNCE with random RoPE time-offset.
+
+    Matches online mu(wav_orig)[b, t] to EMA target mu(voice_shift(wav_orig))[b, t + delta_b]
+    against all B*T frames in the batch:
+      - Voice shift forces speaker invariance (same phonemes, different voice)
+      - Random prefix offset delta_b in [2, max_offset] frames makes RoPE clock cheating impossible
+      - In-batch InfoNCE prevents representation collapse
+    """
+
+    def __init__(self, temperature: float = 0.1, max_offset_frames: int = 12, frame_size: int = 1920):
+        super().__init__()
+        self.temperature = temperature
+        self.max_offset_frames = max_offset_frames
+        self.frame_size = frame_size
+
+    def forward_with_metrics(
+        self,
+        mu_online: torch.Tensor,
+        wav_24k: torch.Tensor,
+        ema_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, D = mu_online.shape
+        device = wav_24k.device
+
+        with torch.no_grad():
+            wav_shift = voice_shift_batch(wav_24k)
+            # Prepend random delta_b frames of quiet noise so RoPE positions differ from wav_orig!
+            deltas = torch.randint(2, self.max_offset_frames + 1, (B,), device=device)
+            padded = []
+            for b in range(B):
+                dl = int(deltas[b].item()) * self.frame_size
+                dr = (self.max_offset_frames - int(deltas[b].item())) * self.frame_size
+                pre = torch.randn(1, dl, device=device) * 1e-4
+                post = torch.randn(1, dr, device=device) * 1e-4
+                padded.append(torch.cat([pre, wav_shift[b], post], dim=-1))
+            wav_shift_pad = torch.stack(padded, dim=0)  # [B, 1, (T + max_offset)*1920]
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+                mu_shift_full, _ = ema_model.encode_posterior(wav_shift_pad)
+            mu_shift_full = mu_shift_full.float()
+
+            # Slice back exact time-aligned frames [B, T, D]
+            aligned = [mu_shift_full[b, int(deltas[b].item()) : int(deltas[b].item()) + T] for b in range(B)]
+            mu_target = torch.stack(aligned, dim=0)  # [B, T, D]
+
+        q = F.normalize(mu_online.reshape(B * T, D), dim=-1)
+        k = F.normalize(mu_target.reshape(B * T, D), dim=-1)
+        logits = (q @ k.T) / self.temperature  # [B*T, B*T]
+        labels = torch.arange(B * T, device=device)
+        loss = F.cross_entropy(logits, labels)
+
+        with torch.no_grad():
+            acc = (logits.argmax(dim=-1) == labels).float().mean().item()
+            pos_cos = (q * k).sum(dim=-1).mean().item()
+        metrics = {
+            "vshift_acc": round(100.0 * acc, 2),
+            "vshift_pos_cos": round(float(pos_cos), 4),
+            "vshift_mi_nats": round(math.log(B * T) - float(loss.item()), 4),
+        }
+        return loss, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 3 Fix #3: Teacher-Free Masked EMA Prediction on 32-D Bottleneck
+# ---------------------------------------------------------------------------
+
+class MaskedEMAPredictionLoss(nn.Module):
+    """Exp 3 Fix #3: Mini-Data2Vec / HuBERT masked span prediction on 32-D mu.
+
+    Zeros out contiguous 3-5 frame (240-400 ms) audio spans (~40% of clip), encodes
+    the masked audio with the online encoder, and predicts clean EMA targets ONLY on
+    masked positions via in-batch InfoNCE (blocks collapse & timestamp shortcuts).
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        hidden_dim: int = 128,
+        mask_prob: float = 0.40,
+        min_span: int = 3,
+        max_span: int = 5,
+        temperature: float = 0.1,
+        frame_size: int = 1920,
+    ):
+        super().__init__()
+        self.mask_prob = mask_prob
+        self.min_span = min_span
+        self.max_span = max_span
+        self.temperature = temperature
+        self.frame_size = frame_size
+        self.predictor = nn.Sequential(
+            nn.Linear(latent_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, latent_dim),
+        )
+
+    def _sample_span_mask(self, batch: int, frames: int, device: torch.device) -> torch.Tensor:
+        mask = torch.zeros(batch, frames, dtype=torch.bool, device=device)
+        target_masked = max(self.min_span, int(round(frames * self.mask_prob)))
+        for b in range(batch):
+            covered = 0
+            attempts = 0
+            while covered < target_masked and attempts < 20:
+                span = int(torch.randint(self.min_span, self.max_span + 1, (1,)).item())
+                # Keep first 2 frames unmasked so causal context exists
+                start = int(torch.randint(2, max(3, frames - span + 1), (1,)).item())
+                mask[b, start : start + span] = True
+                covered = int(mask[b].sum().item())
+                attempts += 1
+        return mask
+
+    def forward_with_metrics(
+        self,
+        wav_24k: torch.Tensor,
+        online_model: nn.Module,
+        ema_model: nn.Module,
+        use_amp: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, C, L = wav_24k.shape
+        device = wav_24k.device
+        T = L // self.frame_size
+
+        with torch.no_grad():
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+                mu_target, _ = ema_model.encode_posterior(wav_24k)
+            mu_target = mu_target.float()  # [B, T, 32]
+
+            mask = self._sample_span_mask(B, T, device)  # [B, T]
+            audio_mask = mask.repeat_interleave(self.frame_size, dim=1)[:, :L].unsqueeze(1)
+            wav_masked = wav_24k.masked_fill(audio_mask, 0.0)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
+            mu_masked, _ = online_model.encode_posterior(wav_masked)
+        pred = self.predictor(mu_masked.float())  # [B, T, 32]
+
+        flat_mask = mask.reshape(-1)
+        flat_idx = torch.nonzero(flat_mask, as_tuple=False).squeeze(1)
+        q = F.normalize(pred.reshape(B * T, -1)[flat_idx], dim=-1)  # [M, 32]
+        k = F.normalize(mu_target.reshape(B * T, -1), dim=-1)  # [B*T, 32]
+        logits = (q @ k.T) / self.temperature  # [M, B*T]
+        loss = F.cross_entropy(logits, flat_idx)
+
+        with torch.no_grad():
+            acc = (logits.argmax(dim=-1) == flat_idx).float().mean().item()
+            pos_cos = (q * k[flat_idx]).sum(dim=-1).mean().item()
+        metrics = {
+            "mask_acc": round(100.0 * acc, 2),
+            "mask_pos_cos": round(float(pos_cos), 4),
+            "mask_mi_nats": round(math.log(B * T) - float(loss.item()), 4),
+            "mask_frac": round(float(mask.float().mean().item()), 3),
+        }
+        return loss, metrics

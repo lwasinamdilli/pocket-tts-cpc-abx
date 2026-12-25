@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pt
+*.pth
+*.safetensors
+*.wav
+*.flac
+*.log
+*.jsonl
+wandb/
+.DS_Store
+README (4).md

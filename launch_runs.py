@@ -1,0 +1,279 @@
+"""Multi-GPU launcher: runs 2 experiments per GPU across 2x A100-40GB GPUs.
+
+Workflow:
+  1. Ensures LibriSpeech (dev-clean + train-clean-100), ABX_data, and HF models
+     (WavLM-Large + WavLM-base-plus-sv) are cached once before spawning workers.
+  2. Creates one shared initial codec/discriminator checkpoint (`init_codec.pt`)
+     so Runs A, B, and C start from bit-for-bit identical weights.
+  3. Launches up to 4 concurrent runs (2 on GPU 0, 2 on GPU 1):
+       - GPU 0: Run A (none) + Run B (wavlm, lambda=25.0)
+       - GPU 1: Run C (cpc, lambda=0.1) + Run C2 (cpc, lambda=0.3) [or 3-run mode]
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from data import DEFAULT_DATA_DIR, download_and_extract
+
+
+def prewarm_hf_models(cache_dir: str, need_wavlm_large: bool = True) -> None:
+    from transformers import WavLMForXVector, WavLMModel
+
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    if need_wavlm_large:
+        print("[launch] Pre-caching microsoft/wavlm-large ...", flush=True)
+        WavLMModel.from_pretrained("microsoft/wavlm-large", cache_dir=cache_dir)
+    print("[launch] Pre-caching microsoft/wavlm-base-plus-sv ...", flush=True)
+    WavLMForXVector.from_pretrained("microsoft/wavlm-base-plus-sv", cache_dir=cache_dir)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Launch Runs A/B/C (2 runs per GPU).")
+    p.add_argument("--out-dir", type=str, default="/dev/shm/abx_runs/exp1")
+    p.add_argument("--data-dir", type=str, default=DEFAULT_DATA_DIR)
+    p.add_argument("--train-split", type=str, default="train-clean-100")
+    p.add_argument("--model-size", type=str, default="pocket", choices=["pocket", "calm"])
+    p.add_argument("--steps", type=int, default=20000)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--eval-every", type=int, default=2000)
+    p.add_argument("--eval-steps", type=str, default="500,1000")
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--lambda-wavlm", type=float, default=25.0)
+    p.add_argument("--lambda-cpc", type=float, default=0.1)
+    p.add_argument("--lambda-cpc-alt", type=float, default=0.3)
+    p.add_argument("--wandb-project", type=str, default="pocket-tts-cpc-abx")
+    p.add_argument("--wandb-group", type=str, default="")
+    p.add_argument(
+        "--grid",
+        type=str,
+        default="4run",
+        choices=["3run", "4run", "cpc-fixes", "exp3-fixes"],
+        help=(
+            "3run: A+B on GPU0, C on GPU1. "
+            "4run: A+B on GPU0, C(0.1)+C(0.3) on GPU1. "
+            "cpc-fixes: 4 CPC fix ablations (exp2). "
+            "exp3-fixes: Voice-shift, De-mean+SpeakerBranch, Masked-EMA, and Voice-shift+De-mean combo (exp3)."
+        ),
+    )
+    p.add_argument("--init-checkpoint", type=str, default=None, help="Reuse an existing shared init checkpoint")
+    p.add_argument("--num-workers", type=int, default=2)
+    p.add_argument("--eval-at-zero", action="store_true")
+    p.add_argument("--skip-download", action="store_true")
+    args = p.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hf_cache = str(Path(args.data_dir) / "hf_cache")
+    py = sys.executable
+    script_dir = Path(__file__).resolve().parent
+
+    # 1. Pre-download datasets & HF models once (no race conditions across 4 workers)
+    if not args.skip_download:
+        for split in ("abx", "dev-clean", args.train_split):
+            if split in ("abx", "dev-clean", "train-clean-100"):
+                download_and_extract(split, args.data_dir)
+        prewarm_hf_models(hf_cache, need_wavlm_large=True)
+
+    # 2. Create or reuse shared initial checkpoint
+    init_ckpt = Path(args.init_checkpoint) if args.init_checkpoint else (out_dir / f"init_codec_s{args.seed}.pt")
+    if not init_ckpt.exists():
+        subprocess.run(
+            [
+                py,
+                str(script_dir / "train.py"),
+                "--mode",
+                "none",
+                "--create-init-only",
+                "--init-checkpoint",
+                str(init_ckpt),
+                "--model-size",
+                args.model_size,
+                "--seed",
+                str(args.seed),
+            ],
+            check=True,
+        )
+
+    # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
+    if args.grid == "exp3-fixes":
+        jobs = [
+            {
+                "name": "exp3_vshift",
+                "gpu": 0,
+                "extra": ["--mode", "vshift", "--lambda-vshift", "0.2"],
+            },
+            {
+                "name": "exp3_demean_spk",
+                "gpu": 0,
+                "extra": ["--mode", "demean", "--speaker-branch", "--lambda-demean", "0.5"],
+            },
+            {
+                "name": "exp3_masked_ema",
+                "gpu": 1,
+                "extra": ["--mode", "masked", "--lambda-mask", "0.2"],
+            },
+            {
+                "name": "exp3_combo_vshift_demean",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "vshift_demean",
+                    "--speaker-branch",
+                    "--lambda-vshift",
+                    "0.2",
+                    "--lambda-demean",
+                    "0.5",
+                ],
+            },
+        ]
+    elif args.grid == "cpc-fixes":
+        lam = str(args.lambda_cpc)
+        jobs = [
+            {
+                "name": "fix1_xbatch",
+                "gpu": 0,
+                "extra": ["--mode", "cpc", "--lambda-cpc", lam, "--cpc-target", "mu", "--cpc-neg-mode", "xbatch"],
+            },
+            {
+                "name": "fix2_pre_tr",
+                "gpu": 0,
+                "extra": ["--mode", "cpc", "--lambda-cpc", lam, "--cpc-target", "pre_tr", "--cpc-neg-mode", "same"],
+            },
+            {
+                "name": "fix3_both_xbatch",
+                "gpu": 1,
+                "extra": ["--mode", "cpc", "--lambda-cpc", lam, "--cpc-target", "pre_tr", "--cpc-neg-mode", "xbatch"],
+            },
+            {
+                "name": "fix4_pre_tr_mixed",
+                "gpu": 1,
+                "extra": ["--mode", "cpc", "--lambda-cpc", lam, "--cpc-target", "pre_tr", "--cpc-neg-mode", "mixed"],
+            },
+        ]
+    else:
+        jobs = [
+            {
+                "name": "runA_none",
+                "gpu": 0,
+                "extra": ["--mode", "none"],
+            },
+            {
+                "name": "runB_wavlm",
+                "gpu": 0,
+                "extra": ["--mode", "wavlm", "--lambda-wavlm", str(args.lambda_wavlm)],
+            },
+            {
+                "name": f"runC_cpc_{args.lambda_cpc}",
+                "gpu": 1,
+                "extra": ["--mode", "cpc", "--lambda-cpc", str(args.lambda_cpc)],
+            },
+        ]
+        if args.grid == "4run":
+            jobs.append(
+                {
+                    "name": f"runC_cpc_{args.lambda_cpc_alt}",
+                    "gpu": 1,
+                    "extra": ["--mode", "cpc", "--lambda-cpc", str(args.lambda_cpc_alt)],
+                }
+            )
+
+    procs: list[tuple[dict, subprocess.Popen, object]] = []
+
+    def _cleanup(signum, frame):
+        print("\n[launch] Caught signal, terminating child runs...", flush=True)
+        for _, proc, _ in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        sys.exit(1)
+
+    signal.signal(signal.SIGINT, _cleanup)
+    signal.signal(signal.SIGTERM, _cleanup)
+
+    for job in jobs:
+        log_path = out_dir / f"{job['name']}.log"
+        cmd = [
+            py,
+            "-u",
+            str(script_dir / "train.py"),
+            "--run-name",
+            job["name"],
+            "--out-dir",
+            str(out_dir),
+            "--data-dir",
+            args.data_dir,
+            "--train-split",
+            args.train_split,
+            "--init-checkpoint",
+            str(init_ckpt),
+            "--model-size",
+            args.model_size,
+            "--steps",
+            str(args.steps),
+            "--batch-size",
+            str(args.batch_size),
+            "--grad-accum",
+            str(args.grad_accum),
+            "--eval-every",
+            str(args.eval_every),
+            "--eval-steps",
+            args.eval_steps,
+            "--log-every",
+            str(args.log_every),
+            "--seed",
+            str(args.seed),
+            "--num-workers",
+            str(args.num_workers),
+            "--hf-cache",
+            hf_cache,
+            "--wandb-project",
+            args.wandb_project,
+            "--wandb-group",
+            args.wandb_group or out_dir.name,
+            "--wandb-dir",
+            str(out_dir / "wandb"),
+            "--device",
+            "cuda:0",  # pinned via CUDA_VISIBLE_DEVICES below
+            *job["extra"],
+        ]
+        if args.eval_at_zero:
+            cmd.append("--eval-at-zero")
+
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(job["gpu"])
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        env["OMP_NUM_THREADS"] = "4"
+        env["MKL_NUM_THREADS"] = "4"
+
+        log_fp = open(log_path, "w")
+        print(f"[launch] Starting {job['name']} on GPU {job['gpu']} -> {log_path}", flush=True)
+        proc = subprocess.Popen(cmd, env=env, stdout=log_fp, stderr=subprocess.STDOUT)
+        procs.append((job, proc, log_fp))
+        time.sleep(1.0)
+
+    print(f"[launch] All {len(procs)} runs launched! Waiting for completion...", flush=True)
+    failed = []
+    for job, proc, log_fp in procs:
+        rc = proc.wait()
+        log_fp.close()
+        status = "OK" if rc == 0 else f"FAILED (rc={rc})"
+        print(f"[launch] {job['name']} (GPU {job['gpu']}) finished: {status}", flush=True)
+        if rc != 0:
+            failed.append(job["name"])
+
+    # Print comparison summary
+    subprocess.run([py, str(script_dir / "compare.py"), "--exp-dir", str(out_dir)], check=False)
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

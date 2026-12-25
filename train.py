@@ -1,0 +1,751 @@
+"""Controlled training script for Runs A (none), B (WavLM), and C (CPC).
+
+All three runs share:
+  - Identical randomly initialized codec & discriminator weights (via --init-checkpoint)
+  - Identical data order and 4-second crops (via DeterministicCropDataset)
+  - Identical optimizer (AdamW lr=8e-4, betas=(0.5, 0.9), transformer wd=0.05, cosine LR)
+  - Identical codec losses (MS-STFT hinge adv + feat matching + multi-scale mel + L1 + KL)
+  - Identical EMA (decay=0.99) and evaluation checkpoints (dev-clean ABX + STOI + SpkSim)
+
+Only the auxiliary objective on the encoder posterior mean `mu` changes:
+  - Run A (--mode none):  none
+  - Run B (--mode wavlm): lambda_wavlm * WavLMDistillLoss(mu, wav)
+  - Run C (--mode cpc):   lambda_cpc   * CPCLoss(mu)
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from data import DEFAULT_DATA_DIR, DeterministicCropDataset
+from eval_abx import SpeakerSimilarityScorer, evaluate_model
+from losses import (
+    CPCLoss,
+    MaskedEMAPredictionLoss,
+    MultiScaleMelLoss,
+    MultiScaleSTFTDiscriminator,
+    VoiceShiftContrastiveLoss,
+    WavLMDistillLoss,
+    feature_matching_loss,
+    hinge_disc_loss,
+    hinge_gen_loss,
+)
+from mimi_vae import MimiVAEConfig, PocketMimiVAE, count_params
+
+
+def set_seed(seed: int) -> None:
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def cosine_lr(step: int, total_steps: int, warmup_steps: int, base_lr: float, min_lr: float = 1e-5) -> float:
+    if step < warmup_steps:
+        return base_lr * float(step + 1) / max(1, warmup_steps)
+    progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def update_ema(ema_model: nn.Module, model: nn.Module, decay: float) -> None:
+    with torch.no_grad():
+        for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+            p_ema.lerp_(p, 1.0 - decay)
+
+
+def compute_latent_diagnostics(mu: torch.Tensor, logvar: torch.Tensor) -> dict[str, float]:
+    """First-principles geometry & collapse diagnostics on the 32-D bottleneck."""
+    with torch.no_grad():
+        mu_f = mu.detach().float()  # [B, T, 32]
+        lv_f = logvar.detach().float()
+        per_dim_std = mu_f.std(dim=(0, 1))  # [32]
+        active_dims = int((per_dim_std > 0.1).sum().item())
+        posterior_std = torch.exp(0.5 * lv_f).mean().item()
+
+        # Effective rank via spectral entropy of centered latent covariance
+        flat = mu_f.reshape(-1, mu_f.shape[-1])
+        flat_c = flat - flat.mean(dim=0, keepdim=True)
+        try:
+            s = torch.linalg.svdvals(flat_c)
+            p = (s.pow(2) / s.pow(2).sum().clamp_min(1e-12)).clamp_min(1e-12)
+            eff_rank = float(torch.exp(-(p * p.log()).sum()).item())
+        except RuntimeError:
+            eff_rank = float("nan")
+
+        # Temporal smoothness / autocorrelation at lag 1 (80ms) and lag 2 (160ms)
+        mu_n = F.normalize(mu_f, dim=-1)
+        lag1 = float((mu_n[:, :-1] * mu_n[:, 1:]).sum(dim=-1).mean().item())
+        lag2 = float((mu_n[:, :-2] * mu_n[:, 2:]).sum(dim=-1).mean().item())
+
+        return {
+            "mu_std": round(float(mu_f.std().item()), 4),
+            "mu_dim_std_min": round(float(per_dim_std.min().item()), 4),
+            "mu_dim_std_max": round(float(per_dim_std.max().item()), 4),
+            "active_dims": active_dims,
+            "effective_rank": round(eff_rank, 2),
+            "posterior_std": round(float(posterior_std), 4),
+            "temporal_cos_lag1": round(lag1, 4),
+            "temporal_cos_lag2": round(lag2, 4),
+        }
+
+
+def measure_encoder_grad_norms(
+    model: PocketMimiVAE,
+    ema_model: PocketMimiVAE,
+    disc: MultiScaleSTFTDiscriminator,
+    mel_fn: MultiScaleMelLoss,
+    aux_module: nn.Module | None,
+    mode: str,
+    x: torch.Tensor,
+    args: argparse.Namespace,
+) -> dict[str, float]:
+    """Non-destructively measure ||grad_enc(codec_loss)||, ||grad_enc(weighted_aux)||, and their cosine alignment."""
+    # Cap micro-batch to 4 items so grad-norm check never spikes VRAM
+    x_sub = x[: min(4, x.shape[0])]
+    enc_params = model.encoder_parameters()
+    model.zero_grad(set_to_none=True)
+    if aux_module is not None:
+        aux_module.zero_grad(set_to_none=True)
+
+    use_amp = args.bf16 and x_sub.is_cuda
+    use_pre_tr = mode == "cpc" and args.cpc_target == "pre_tr"
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+        out = model(x_sub, return_pre_tr=use_pre_tr)
+    x_hat = out["x_hat"].float()
+    mu = out["mu"].float()
+    l_kl = out["kl_loss"].float()
+
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+        _, real_fmaps = disc(x_sub)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+        fake_logits, fake_fmaps = disc(x_hat)
+
+    l_adv = hinge_gen_loss(fake_logits)
+    l_feat = feature_matching_loss(real_fmaps, fake_fmaps)
+    codec_loss = args.w_adv * l_adv + args.w_feat * l_feat + args.w_kl * l_kl
+    if not args.no_recon_loss:
+        l_mel = mel_fn(x_sub, x_hat)
+        l_l1 = (x_sub - x_hat).abs().mean()
+        codec_loss = codec_loss + args.w_mel * l_mel + args.w_l1 * l_l1
+
+    grads_codec = torch.autograd.grad(
+        codec_loss, enc_params, retain_graph=(mode not in ("none", "masked")), allow_unused=True
+    )
+    gn_codec = math.sqrt(
+        sum(g.detach().float().pow(2).sum().item() for g in grads_codec if g is not None)
+    )
+
+    gn_aux = 0.0
+    grad_cos = 0.0
+    if mode != "none":
+        if mode == "cpc":
+            assert aux_module is not None
+            cpc_in = out["h_pre_tr"].float() if use_pre_tr else mu
+            aux_loss = args.lambda_cpc * aux_module(cpc_in)
+        elif mode == "wavlm":
+            assert aux_module is not None
+            aux_loss = args.lambda_wavlm * aux_module(mu, x_sub)
+        elif mode == "vshift":
+            assert aux_module is not None
+            v_l, _ = aux_module.forward_with_metrics(mu, x_sub, ema_model, use_amp=use_amp)
+            aux_loss = args.lambda_vshift * v_l
+        elif mode == "demean":
+            aux_loss = args.lambda_demean * mu.mean(dim=1).pow(2).mean()
+        elif mode == "vshift_demean":
+            assert aux_module is not None
+            v_l, _ = aux_module.forward_with_metrics(mu, x_sub, ema_model, use_amp=use_amp)
+            aux_loss = args.lambda_vshift * v_l + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
+        elif mode == "masked":
+            assert aux_module is not None
+            m_l, _ = aux_module.forward_with_metrics(x_sub, model, ema_model, use_amp=use_amp)
+            aux_loss = args.lambda_mask * m_l
+        else:
+            raise ValueError(f"Unknown mode={mode}")
+
+        grads_aux = torch.autograd.grad(aux_loss, enc_params, allow_unused=True)
+        gn_aux = math.sqrt(
+            sum(g.detach().float().pow(2).sum().item() for g in grads_aux if g is not None)
+        )
+        dot = sum(
+            (gc.detach().float() * ga.detach().float()).sum().item()
+            for gc, ga in zip(grads_codec, grads_aux)
+            if gc is not None and ga is not None
+        )
+        grad_cos = dot / max(gn_codec * gn_aux, 1e-12)
+        del grads_aux
+
+    del out, x_hat, mu, real_fmaps, fake_logits, fake_fmaps, grads_codec
+    model.zero_grad(set_to_none=True)
+    if aux_module is not None:
+        aux_module.zero_grad(set_to_none=True)
+
+    return {
+        "gn_enc_codec": round(gn_codec, 5),
+        "gn_enc_aux": round(gn_aux, 5),
+        "gn_enc_ratio": round(gn_aux / max(gn_codec, 1e-8), 5),
+        "gn_enc_cos": round(grad_cos, 4),
+    }
+
+
+def create_shared_init(init_path: Path, model_size: str, seed: int) -> None:
+    init_path.parent.mkdir(parents=True, exist_ok=True)
+    set_seed(seed)
+    cfg = MimiVAEConfig.pocket() if model_size == "pocket" else MimiVAEConfig.calm_speech()
+    model = PocketMimiVAE(cfg)
+    disc = MultiScaleSTFTDiscriminator()
+    torch.save(
+        {
+            "model_size": model_size,
+            "seed": seed,
+            "model": model.state_dict(),
+            "disc": disc.state_dict(),
+        },
+        init_path,
+    )
+    print(
+        f"[init] Saved shared init checkpoint -> {init_path} "
+        f"(model={count_params(model)/1e6:.2f}M, disc={count_params(disc)/1e6:.2f}M, seed={seed})"
+    )
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Train Pocket TTS Mimi VAE (Runs A / B / C & Fixes).")
+    p.add_argument(
+        "--mode",
+        type=str,
+        required=True,
+        choices=["none", "wavlm", "cpc", "vshift", "demean", "masked", "vshift_demean"],
+    )
+    p.add_argument("--run-name", type=str, default=None)
+    p.add_argument("--out-dir", type=str, default="/dev/shm/abx_runs")
+    p.add_argument("--data-dir", type=str, default=DEFAULT_DATA_DIR)
+    p.add_argument("--train-split", type=str, default="train-clean-100")
+    p.add_argument("--init-checkpoint", type=str, default=None)
+    p.add_argument("--create-init-only", action="store_true")
+
+    # Model & data
+    p.add_argument("--model-size", type=str, default="pocket", choices=["pocket", "calm"])
+    p.add_argument("--speaker-branch", action="store_true", help="Separate clip-level speaker summary feeding decoder")
+    p.add_argument("--crop-sec", type=float, default=4.0)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=2, help="Micro-batch accumulation steps")
+    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--seed", type=int, default=42)
+
+    # Optimization (Moshi Sec 3.3.1 & CALM Tab 13)
+    p.add_argument("--steps", type=int, default=20000)
+    p.add_argument("--lr", type=float, default=8e-4)
+    p.add_argument("--min-lr", type=float, default=1e-5)
+    p.add_argument("--warmup-steps", type=int, default=500)
+    p.add_argument("--transformer-wd", type=float, default=5e-2)
+    p.add_argument("--ema-decay", type=float, default=0.99)
+    p.add_argument("--grad-clip", type=float, default=5.0)
+    p.add_argument("--bf16", action="store_true", default=True)
+    p.add_argument("--no-bf16", action="store_false", dest="bf16")
+
+    # Codec loss weights (Audiocraft default.yaml + CALM Tab 13)
+    p.add_argument("--w-mel", type=float, default=2.0)
+    p.add_argument("--w-l1", type=float, default=0.1)
+    p.add_argument("--w-adv", type=float, default=4.0)
+    p.add_argument("--w-feat", type=float, default=4.0)
+    p.add_argument("--w-kl", type=float, default=0.01)
+    p.add_argument("--no-recon-loss", action="store_true", help="Adversarial-only mode (Moshi Sec 3.3.1)")
+    p.add_argument("--disc-every", type=int, default=1)
+
+    # Auxiliary weights (README (4).md & CALM Tab 13)
+    p.add_argument("--lambda-cpc", type=float, default=0.1)
+    p.add_argument("--lambda-wavlm", type=float, default=25.0)
+    p.add_argument("--wavlm-layer", type=int, default=-1)
+    p.add_argument("--cpc-hidden", type=int, default=128)
+    p.add_argument("--cpc-steps", type=int, default=2)
+    p.add_argument("--cpc-temp", type=float, default=0.1)
+    p.add_argument("--cpc-neg-mode", type=str, default="same", choices=["same", "xbatch", "mixed"])
+    p.add_argument("--cpc-target", type=str, default="mu", choices=["mu", "pre_tr"])
+    p.add_argument("--lambda-vshift", type=float, default=0.2)
+    p.add_argument("--lambda-demean", type=float, default=0.5)
+    p.add_argument("--lambda-mask", type=float, default=0.2)
+
+    # Logging, eval & device
+    p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--eval-every", type=int, default=2000)
+    p.add_argument("--eval-steps", type=str, default="", help="Comma-separated extra eval steps (e.g. 500,1000)")
+    p.add_argument("--eval-at-zero", action="store_true", help="Evaluate random init at step 0")
+    p.add_argument("--max-recon-clips", type=int, default=200)
+    p.add_argument("--skip-eval", action="store_true")
+    p.add_argument("--hf-cache", type=str, default=None)
+
+    # Weights & Biases
+    p.add_argument("--wandb-project", type=str, default="")
+    p.add_argument("--wandb-group", type=str, default="")
+    p.add_argument("--wandb-dir", type=str, default="/dev/shm/abx_runs/wandb")
+    return p
+
+
+def main():
+    args = build_argparser().parse_args()
+
+    if args.create_init_only:
+        assert args.init_checkpoint is not None, "--init-checkpoint required with --create-init-only"
+        create_shared_init(Path(args.init_checkpoint), args.model_size, args.seed)
+        return
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+    device = torch.device(args.device)
+    hf_cache = args.hf_cache or str(Path(args.data_dir) / "hf_cache")
+    run_name = args.run_name or f"run_{args.mode}_s{args.seed}"
+    run_dir = Path(args.out_dir) / run_name
+    ckpt_dir = run_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # Save exact experiment config for reproducibility
+    with open(run_dir / "config.json", "w") as fp:
+        json.dump(vars(args), fp, indent=2)
+
+    wb_run = None
+    if args.wandb_project:
+        import wandb
+
+        Path(args.wandb_dir).mkdir(parents=True, exist_ok=True)
+        wb_run = wandb.init(
+            project=args.wandb_project,
+            group=args.wandb_group or Path(args.out_dir).name,
+            name=run_name,
+            dir=args.wandb_dir,
+            config=vars(args),
+            tags=[args.mode, args.model_size, args.train_split],
+        )
+        print(f"[{run_name}] W&B run initialized: {wb_run.url}", flush=True)
+
+    # Build model & discriminator with shared initial weights
+    set_seed(args.seed)
+    cfg = (
+        MimiVAEConfig.pocket(use_speaker_branch=args.speaker_branch)
+        if args.model_size == "pocket"
+        else MimiVAEConfig.calm_speech(use_speaker_branch=args.speaker_branch)
+    )
+    model = PocketMimiVAE(cfg).to(device)
+    disc = MultiScaleSTFTDiscriminator().to(device)
+
+    if args.init_checkpoint and Path(args.init_checkpoint).exists():
+        init_ckpt = torch.load(args.init_checkpoint, map_location="cpu", weights_only=False)
+        missing, unexpected = model.load_state_dict(init_ckpt["model"], strict=not args.speaker_branch)
+        disc.load_state_dict(init_ckpt["disc"])
+        extra_msg = f" (new speaker_branch params: {len(missing)})" if missing else ""
+        print(f"[{run_name}] Loaded shared init from {args.init_checkpoint}{extra_msg}", flush=True)
+    else:
+        print(f"[{run_name}] Using fresh seeded init (seed={args.seed})", flush=True)
+
+    ema_model = copy.deepcopy(model).eval()
+    for p in ema_model.parameters():
+        p.requires_grad_(False)
+
+    # Auxiliary objective module (included in generator optimizer!)
+    aux_module: nn.Module | None = None
+    aux_params: list[nn.Parameter] = []
+    if args.mode == "cpc":
+        set_seed(args.seed + 1001)
+        cpc_dim = cfg.dimension if args.cpc_target == "pre_tr" else cfg.latent_dim
+        aux_module = CPCLoss(
+            latent_dim=cpc_dim,
+            hidden_dim=args.cpc_hidden,
+            num_steps=args.cpc_steps,
+            temperature=args.cpc_temp,
+            neg_mode=args.cpc_neg_mode,
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+    elif args.mode == "wavlm":
+        set_seed(args.seed + 2002)
+        aux_module = WavLMDistillLoss(
+            latent_dim=cfg.latent_dim,
+            layer=args.wavlm_layer,
+            cache_dir=hf_cache,
+        ).to(device)
+        aux_params = aux_module.trainable_parameters()
+    elif args.mode in ("vshift", "vshift_demean"):
+        aux_module = VoiceShiftContrastiveLoss(temperature=0.1, max_offset_frames=12, frame_size=model.frame_size).to(device)
+    elif args.mode == "masked":
+        set_seed(args.seed + 3003)
+        aux_module = MaskedEMAPredictionLoss(
+            latent_dim=cfg.latent_dim, hidden_dim=128, frame_size=model.frame_size
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+
+    mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
+
+    # Optimizers (Moshi Sec 3.3.1: AdamW betas=(0.5, 0.9), transformer wd=0.05)
+    gen_groups = model.parameter_groups(lr=args.lr, transformer_wd=args.transformer_wd)
+    if aux_params:
+        gen_groups.append({"params": aux_params, "lr": args.lr, "weight_decay": 0.0})
+    opt_g = torch.optim.AdamW(gen_groups, lr=args.lr, betas=(0.5, 0.9))
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=args.lr, betas=(0.5, 0.9), weight_decay=0.0)
+
+    # Deterministic crop dataset (exact same order & crops across A, B, C)
+    split_dir = Path(args.data_dir) / "LibriSpeech" / args.train_split
+    dataset = DeterministicCropDataset(
+        split_dir=split_dir,
+        crop_sec=args.crop_sec,
+        sample_rate=cfg.sample_rate,
+        total_samples=args.steps * args.batch_size * args.grad_accum,
+        seed=args.seed,
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=False,  # Deterministic per-index RNG handles shuffling identically across runs!
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        drop_last=True,
+        persistent_workers=args.num_workers > 0,
+    )
+
+    print(
+        f"[{run_name}] mode={args.mode} device={device} model={count_params(model)/1e6:.2f}M "
+        f"disc={count_params(disc)/1e6:.2f}M aux={sum(p.numel() for p in aux_params)/1e3:.1f}K "
+        f"steps={args.steps} bs={args.batch_size}x{args.grad_accum}={args.batch_size*args.grad_accum} "
+        f"crop={args.crop_sec}s files={len(dataset.entries)} bf16={args.bf16}",
+        flush=True,
+    )
+
+    train_log_path = run_dir / "train.jsonl"
+    eval_log_path = run_dir / "eval.jsonl"
+    spk_scorer: SpeakerSimilarityScorer | None = None
+    best_across_abx = float("inf")
+
+    def run_eval_and_save(step_num: int) -> None:
+        nonlocal spk_scorer, best_across_abx
+        if args.skip_eval:
+            return
+        t0 = time.time()
+        if spk_scorer is None:
+            spk_scorer = SpeakerSimilarityScorer(device=device, cache_dir=hf_cache)
+        n_audio = 3 if wb_run is not None else 0
+        eval_out = evaluate_model(
+            ema_model,
+            data_dir=args.data_dir,
+            device=device,
+            max_recon_clips=args.max_recon_clips,
+            spk_scorer=spk_scorer,
+            hf_cache=hf_cache,
+            return_audio_samples=n_audio,
+        )
+        if n_audio > 0:
+            metrics, audio_samples = eval_out
+        else:
+            metrics, audio_samples = eval_out, []
+
+        metrics["step"] = step_num
+        metrics["mode"] = args.mode
+        metrics["run_name"] = run_name
+        metrics["eval_sec"] = round(time.time() - t0, 1)
+        with open(eval_log_path, "a") as fp:
+            fp.write(json.dumps(metrics) + "\n")
+        print(
+            f"[{run_name}] EVAL step={step_num} | "
+            f"within_ABX={metrics['within_abx']:.2f}% across_ABX={metrics['across_abx']:.2f}% "
+            f"(gap={metrics['speaker_gap_abx']:.2f}%, skipped={metrics['skipped_short_pct']:.1f}%) | "
+            f"STOI={metrics['stoi']:.3f} SpkSim={metrics['spk_sim']:.3f} "
+            f"Mel={metrics['mel_loss']:.3f} SI-SNR={metrics['si_snr']:.2f} ({metrics['eval_sec']}s)",
+            flush=True,
+        )
+
+        if wb_run is not None:
+            import wandb
+
+            wb_eval = {
+                "eval/within_abx": metrics["within_abx"],
+                "eval/across_abx": metrics["across_abx"],
+                "eval/speaker_gap_abx": metrics["speaker_gap_abx"],
+                "eval/stoi": metrics["stoi"],
+                "eval/spk_sim": metrics["spk_sim"],
+                "eval/mel_loss": metrics["mel_loss"],
+                "eval/si_snr": metrics["si_snr"],
+                "eval/skipped_short_pct": metrics["skipped_short_pct"],
+                "eval/mean_seg_frames": metrics["mean_seg_frames"],
+                "eval/time_sec": metrics["eval_sec"],
+            }
+            for i, s in enumerate(audio_samples):
+                wb_eval[f"eval/audio_{i}_recon"] = wandb.Audio(
+                    s["hat"],
+                    sample_rate=s["sr"],
+                    caption=f"{s['uid']} | step={step_num} STOI={s['stoi']} SpkSim={s['spk_sim']}",
+                )
+                if step_num <= max(args.eval_every, 1000):
+                    wb_eval[f"eval/audio_{i}_ref"] = wandb.Audio(
+                        s["ref"], sample_rate=s["sr"], caption=f"{s['uid']} (ground truth)"
+                    )
+            wb_run.log(wb_eval, step=step_num)
+
+        # Save latest & best checkpoints
+        payload = {
+            "step": step_num,
+            "model_size": args.model_size,
+            "mode": args.mode,
+            "model": model.state_dict(),
+            "ema_model": ema_model.state_dict(),
+            "metrics": metrics,
+        }
+        torch.save(payload, ckpt_dir / "latest.pt")
+        if metrics["across_abx"] < best_across_abx:
+            best_across_abx = metrics["across_abx"]
+            torch.save(payload, ckpt_dir / "best_abx.pt")
+
+    if args.eval_at_zero:
+        run_eval_and_save(0)
+
+    extra_eval_steps = {int(s) for s in args.eval_steps.split(",") if s.strip()}
+    grad_check_steps = {1, 50, 100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 15000, 20000}
+    t_start = time.time()
+    t_log = time.time()
+    use_amp = args.bf16 and device.type == "cuda"
+    loader_iter = iter(loader)
+    g_params_all = [p for pg in opt_g.param_groups for p in pg["params"]]
+
+    for step in range(1, args.steps + 1):
+        # Update cosine LR
+        lr_now = cosine_lr(step - 1, args.steps, args.warmup_steps, args.lr, args.min_lr)
+        for pg in opt_g.param_groups:
+            pg["lr"] = lr_now
+        for pg in opt_d.param_groups:
+            pg["lr"] = lr_now
+
+        # Fetch grad_accum micro-batches deterministically
+        micro_batches = [next(loader_iter).to(device, non_blocking=True) for _ in range(args.grad_accum)]
+
+        # Optional periodic encoder gradient norm diagnostic (on first micro-batch)
+        gn_diag: dict[str, float] | None = None
+        if step in grad_check_steps:
+            gn_diag = measure_encoder_grad_norms(
+                model, ema_model, disc, mel_fn, aux_module, args.mode, micro_batches[0], args
+            )
+
+        # ---- 1. Discriminator update (bf16 convs, detached fakes, zero extra graph) ----
+        d_loss_val = 0.0
+        if step % args.disc_every == 0:
+            for p in disc.parameters():
+                p.requires_grad_(True)
+            opt_d.zero_grad(set_to_none=True)
+            for wav in micro_batches:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    fake_d = model(wav)["x_hat"].float()
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    real_logits, _ = disc(wav)
+                    fake_logits_d, _ = disc(fake_d)
+                d_loss = hinge_disc_loss(real_logits, fake_logits_d) / args.grad_accum
+                d_loss.backward()
+                d_loss_val += float(d_loss.item())
+                del fake_d, real_logits, fake_logits_d, d_loss
+            torch.nn.utils.clip_grad_norm_(disc.parameters(), args.grad_clip)
+            opt_d.step()
+
+        # ---- 2. Generator (+ aux module) update with gradient accumulation ----
+        for p in disc.parameters():
+            p.requires_grad_(False)
+        opt_g.zero_grad(set_to_none=True)
+
+        m_total = m_codec = m_mel = m_l1 = m_adv = m_feat = m_kl = 0.0
+        m_aux_raw = m_aux_w = 0.0
+        aux_extra: dict[str, float] = {}
+        latent_diag: dict[str, float] | None = None
+        should_log = step == 1 or step % args.log_every == 0 or gn_diag is not None
+
+        use_pre_tr = args.mode == "cpc" and args.cpc_target == "pre_tr"
+        for mb_i, wav in enumerate(micro_batches):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                out = model(wav, return_pre_tr=use_pre_tr)
+            x_hat = out["x_hat"].float()
+            mu = out["mu"].float()
+            logvar = out["logvar"].float()
+            l_kl = out["kl_loss"].float()
+
+            if should_log and mb_i == 0:
+                latent_diag = compute_latent_diagnostics(mu, logvar)
+
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                _, real_fmaps = disc(wav)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                fake_logits_g, fake_fmaps = disc(x_hat)
+
+            l_adv = hinge_gen_loss(fake_logits_g)
+            l_feat = feature_matching_loss(real_fmaps, fake_fmaps)
+            l_mel = mel_fn(wav, x_hat)
+            l_l1 = (wav - x_hat).abs().mean()
+
+            codec_loss = args.w_adv * l_adv + args.w_feat * l_feat + args.w_kl * l_kl
+            if not args.no_recon_loss:
+                codec_loss = codec_loss + args.w_mel * l_mel + args.w_l1 * l_l1
+
+            l_aux_raw = torch.zeros((), device=device)
+            l_aux_weighted = torch.zeros((), device=device)
+            if args.mode == "cpc":
+                assert aux_module is not None
+                cpc_in = out["h_pre_tr"].float() if use_pre_tr else mu
+                l_aux_raw, cpc_m = aux_module.forward_with_metrics(cpc_in)
+                l_aux_weighted = args.lambda_cpc * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = cpc_m
+            elif args.mode == "wavlm":
+                assert aux_module is not None
+                l_aux_raw = aux_module(mu, wav)
+                l_aux_weighted = args.lambda_wavlm * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {"wavlm_cos_sim": round(1.0 - float(l_aux_raw.item()), 4)}
+            elif args.mode == "vshift":
+                assert aux_module is not None
+                l_aux_raw, v_m = aux_module.forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)
+                l_aux_weighted = args.lambda_vshift * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = v_m
+            elif args.mode == "demean":
+                l_aux_raw = mu.mean(dim=1).pow(2).mean()
+                l_aux_weighted = args.lambda_demean * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {"demean_sq": round(float(l_aux_raw.item()), 4)}
+            elif args.mode == "vshift_demean":
+                assert aux_module is not None
+                l_vs, v_m = aux_module.forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)
+                l_dm = mu.mean(dim=1).pow(2).mean()
+                l_aux_raw = l_vs
+                l_aux_weighted = args.lambda_vshift * l_vs + args.lambda_demean * l_dm
+                if mb_i == 0:
+                    aux_extra = {**v_m, "demean_sq": round(float(l_dm.item()), 4)}
+            elif args.mode == "masked":
+                assert aux_module is not None
+                l_aux_raw, m_m = aux_module.forward_with_metrics(wav, model, ema_model, use_amp=use_amp)
+                l_aux_weighted = args.lambda_mask * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = m_m
+
+            total_g_loss = (codec_loss + l_aux_weighted) / args.grad_accum
+            total_g_loss.backward()
+
+            inv_ga = 1.0 / args.grad_accum
+            m_total += float(total_g_loss.item())
+            m_codec += float(codec_loss.item()) * inv_ga
+            m_mel += float(l_mel.item()) * inv_ga
+            m_l1 += float(l_l1.item()) * inv_ga
+            m_adv += float(l_adv.item()) * inv_ga
+            m_feat += float(l_feat.item()) * inv_ga
+            m_kl += float(l_kl.item()) * inv_ga
+            m_aux_raw += float(l_aux_raw.item()) * inv_ga
+            m_aux_w += float(l_aux_weighted.item()) * inv_ga
+            del out, x_hat, mu, logvar, real_fmaps, fake_logits_g, fake_fmaps, total_g_loss
+
+        g_grad_norm = float(torch.nn.utils.clip_grad_norm_(g_params_all, args.grad_clip).item())
+        opt_g.step()
+
+        update_ema(ema_model, model, decay=args.ema_decay)
+
+        # ---- 3. Logging ----
+        if should_log:
+            dt = time.time() - t_log
+            steps_since = args.log_every if step > 1 and step % args.log_every == 0 else 1
+            ms_per_step = 1000.0 * dt / max(steps_since, 1)
+            if step % args.log_every == 0:
+                t_log = time.time()
+
+            vram_gb = (
+                torch.cuda.max_memory_allocated(device) / 1e9 if device.type == "cuda" else 0.0
+            )
+            rec = {
+                "step": step,
+                "lr": round(lr_now, 6),
+                "g_total": round(m_total, 4),
+                "codec": round(m_codec, 4),
+                "mel": round(m_mel, 4),
+                "l1": round(m_l1, 4),
+                "adv": round(m_adv, 4),
+                "feat": round(m_feat, 4),
+                "kl": round(m_kl, 4),
+                "d_loss": round(d_loss_val, 4),
+                "aux_raw": round(m_aux_raw, 4),
+                "aux_w": round(m_aux_w, 4),
+                "g_grad_norm": round(g_grad_norm, 4),
+                "ms_step": round(ms_per_step, 1),
+                "vram_gb": round(vram_gb, 2),
+                "elapsed_s": round(time.time() - t_start, 1),
+            }
+            if latent_diag:
+                rec.update(latent_diag)
+            if aux_extra:
+                rec.update(aux_extra)
+            if gn_diag is not None:
+                rec.update(gn_diag)
+            with open(train_log_path, "a") as fp:
+                fp.write(json.dumps(rec) + "\n")
+
+            if wb_run is not None:
+                wb_log = {
+                    "train/g_total": m_total,
+                    "train/codec_loss": m_codec,
+                    "train/mel_loss": m_mel,
+                    "train/l1_loss": m_l1,
+                    "train/adv_loss": m_adv,
+                    "train/feat_loss": m_feat,
+                    "train/kl_loss": m_kl,
+                    "train/d_loss": d_loss_val,
+                    "train/lr": lr_now,
+                    "train/g_grad_norm": g_grad_norm,
+                    "aux/loss_raw": m_aux_raw,
+                    "aux/loss_weighted": m_aux_w,
+                    "sys/vram_gb": vram_gb,
+                    "sys/ms_per_step": ms_per_step,
+                }
+                if latent_diag:
+                    for k, v in latent_diag.items():
+                        wb_log[f"latent/{k}"] = v
+                if aux_extra:
+                    for k, v in aux_extra.items():
+                        wb_log[f"aux/{k}"] = v
+                if gn_diag is not None:
+                    wb_log["grad/enc_codec_norm"] = gn_diag["gn_enc_codec"]
+                    wb_log["grad/enc_aux_norm"] = gn_diag["gn_enc_aux"]
+                    wb_log["grad/enc_aux_to_codec_ratio"] = gn_diag["gn_enc_ratio"]
+                    wb_log["grad/enc_cos_sim"] = gn_diag["gn_enc_cos"]
+                wb_run.log(wb_log, step=step)
+
+            gn_str = (
+                f" | gn(codec={gn_diag['gn_enc_codec']:.2f}, aux={gn_diag['gn_enc_aux']:.2f}, "
+                f"ratio={gn_diag['gn_enc_ratio']:.2f}, cos={gn_diag['gn_enc_cos']:+.2f})"
+                if gn_diag
+                else ""
+            )
+            lat_str = (
+                f" rank={latent_diag['effective_rank']:.1f} act={latent_diag['active_dims']}/32"
+                if latent_diag
+                else ""
+            )
+            print(
+                f"[{run_name}] step={step:5d}/{args.steps} "
+                f"codec={rec['codec']:.3f} (mel={rec['mel']:.3f} adv={rec['adv']:.2f} "
+                f"feat={rec['feat']:.2f} kl={rec['kl']:.3f}) d={rec['d_loss']:.2f} "
+                f"aux={rec['aux_raw']:.3f}({rec['aux_w']:.3f}){lat_str} "
+                f"vram={vram_gb:.1f}G {ms_per_step:.0f}ms/st{gn_str}",
+                flush=True,
+            )
+
+        # ---- 5. Periodic evaluation ----
+        if (args.eval_every > 0 and step % args.eval_every == 0) or (step in extra_eval_steps):
+            run_eval_and_save(step)
+
+    # Final eval & save if not just evaluated
+    if not ((args.eval_every > 0 and args.steps % args.eval_every == 0) or (args.steps in extra_eval_steps)):
+        run_eval_and_save(args.steps)
+    if wb_run is not None:
+        wb_run.finish()
+    print(f"[{run_name}] DONE in {(time.time() - t_start)/60.0:.1f} min.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
