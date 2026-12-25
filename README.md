@@ -20,7 +20,8 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 3 (Speaker/Mask Fixes)** | Separate Decoder Speaker Branch + Clip De-mean | `29.73%` *(4k)* | `25.94%` | `0.747 / 0.803` | First teacher-free run to beat Run A (`gap=3.8%`). Contrastive `vshift` stalled at `32.3%` due to instance-repulsion (`97%` acc). |
 | **Exp 4 (Clustering Breakthrough)** | **HuBERT Iter-1 (`CMVN-MFCC K=100`) + Speaker Branch** | `23.97%` *(6k)* (`24.50%` @ 4k) | `17.93%` | `0.745 / 0.834` | **Shattered the 30% wall!** Closed ~70% of the A → WavLM gap with **zero pretrained teacher**. |
 | **Exp 5 (Iter-2 vs. Matched 6k WavLM)** | **HuBERT Iter-2 (`K=256`) + Speaker Branch** | **`23.51%`** *(6k)* (`25.02%` @ 2k) | **`18.01%`** | **`0.771 / 0.848`** | **New best teacher-free ABX (`23.51%`) + massively beat matched WavLM-6k on STOI (`0.771` vs `0.706`), SpkSim (`0.848` vs `0.783`), and Mel (`0.337` vs `0.379`).** Matched WavLM-6k hit `19.10%` ABX (trading off audio quality). |
-| **Exp 6 (Live Now — 20k Scale)** | **Iter-2 (`λ=1`, `λ=3`, `λ=3` + Bidir Masked Head)** vs. **WavLM-20k** | *running…* | *running…* | *running…* | Scaling 3.3× to 20,000 steps + testing higher cluster weight (`λ=3`) & a training-only 2-layer bidirectional Transformer masked head (dropped at inference). |
+| **Exp 6 (Stopped @ 8k — Ceiling Diagnosis)** | Iter-2 (`λ=1`, `λ=3`, `λ=3` + Bidir Head) vs. **WavLM-20k** | `24.00%` *(6k–8k)* | `18.44%` | `0.740 / 0.815` | **Crucial finding:** Scaling + `λ=3` + bidir head ALL hit an exact `~24.0%` floor (= the ABX of their `23.97%` Iter-1 labeler!) because `0.5×` unmasked loss memorized noisy labels. WavLM-20k plunged to **`17.19%`** @ 8k. |
+| **Exp 7 (Live Now — Breaking the 24% Floor)** | **100% Masked-Only** + **Self-Trained 15.8M Mini-HuBERT Distillation** | *running…* | *running…* | *running…* | Pretrained our own 15.8M bidirectional Mini-HuBERT from scratch on `train-clean-100` in 29m (`12.99%` within / `22.11%` across ABX on layer 6 CMVN); distilling it into Pocket TTS + testing 100% masked-only (`clean_weight=0.0`). |
 
 ---
 
@@ -154,16 +155,33 @@ We fit a second-round k-means codebook (`fit_iter2_kmeans.py`, `K=256`, perplexi
 
 ---
 
-### Experiment 6 (Running Live — 20,000 Steps) — Scaling + Stronger Cluster Weight + Training-Only Bidirectional Masked Head
+### Experiment 6 (Stopped Early @ 8k) — Scaling + `λ=3` + Bidirectional Head Hit the Teacher's 24% Floor
 
-Scaling 3.3× to **20,000 steps** (~7–8 hrs; evals at `1k, 2k, 4k, 6k, 8k, 10k, 12k, 14k, 16k, 18k, 20k`, same `init_codec_s42.pt`, W&B group `exp6_scale_bidir`):
+| Run | Across @ 2k | Across @ 4k | Across @ 6k | Across @ 8k (Within) | STOI / SpkSim (latest) | W&B Run |
+| --- | ---: | ---: | ---: | :---: | :---: | --- |
+| **`exp6_wavlm_20k`** *(300M teacher)* | 25.69% | **21.49%** | **18.91%** | **17.19%** (**14.14%**) | 0.714 / 0.811 *(8k)* | [tqbfsklm](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/tqbfsklm) |
+| `exp6_iter2_lam3_20k` *(no teacher)* | 25.11% | 24.16% | 24.00% | 24.08% (18.44%) | **0.740 / 0.815** *(8k)* | [hdpwhmjw](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/hdpwhmjw) |
+| `exp6_iter2_bidir_lam3_20k` *(no teacher)* | **25.06%** | 24.65% | 24.39% | — | 0.733 / 0.813 *(6k)* | [2zdns37r](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/2zdns37r) |
+| `exp6_iter2_lam1_20k` *(no teacher)* | 26.85% | 24.98% | 24.63% | — | 0.729 / 0.794 *(6k)* | [luwt1fvs](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/luwt1fvs) |
+
+**Diagnosis:** While both `λ=3` runs beat WavLM early (steps 1k–2k), all three Iter-2 variants plateaued right at **`~24.0%`** — the exact ABX of their Iter-1 labeler (`23.97%`). Supervising unmasked frames (`clean_weight=0.5`) allowed the student to memorize its teacher's noisy cluster boundaries rather than generalizing past them. We stopped Exp 6 early at step 8k to test both fixes directly in Exp 7.
+
+---
+
+### Experiment 7 (Running Live — 6,000 Steps) — 100% Masked-Only & Self-Trained 15.8M Mini-HuBERT Distillation
+
+First, we trained a standalone **15.8M-parameter bidirectional Mini-HuBERT** (`train_mini_hubert.py`) from scratch on `train-clean-100` (zero pretrained weights, zero external data, 100% masked-only loss, 29 min total on 1 A100):
+- **Iter 1** (`K=100` on 50 Hz CMVN MFCCs, 5k steps): `42.4%` masked acc → `13.89%` within / `23.06%` across ABX (12.5 Hz layer 6).
+- **Iter 2** (`K=500` on Iter-1 layer-6 features, 6k steps): `35.6%` masked acc → **`12.99%` within / `22.11%` across ABX** (12.5 Hz layer 6 + per-clip CMVN).
+
+Then we launched 4 matched 6,000-step Pocket TTS runs (2 per A100, same `init_codec_s42.pt`, W&B group `exp7_breakthrough`):
 
 | Run | GPU | Idea | W&B Run |
 | --- | :---: | --- | --- |
-| `exp6_wavlm_20k` | 0 | **Scaled WavLM-Large baseline (`20k` steps, `λ=25`)** — production-scale teacher ceiling. | [tqbfsklm](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/tqbfsklm) |
-| `exp6_iter2_lam1_20k` | 0 | **Scaled Exp 5 Winner (`20k` steps, `λ=1.0`):** Pure HuBERT Iter-2 (`K=256`) + speaker branch. | [luwt1fvs](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/luwt1fvs) |
-| `exp6_iter2_lam3_20k` | 1 | **Stronger Cluster Weight (`20k` steps, `λ=3.0`):** Uses our `+0.065` STOI/SpkSim buffer to push 32-D `mu` harder toward phonetic clusters. | [hdpwhmjw](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/hdpwhmjw) |
-| `exp6_iter2_bidir_lam3_20k` | 1 | **Training-Only Bidirectional Masked Head (`20k` steps, `λ=3.0`):** Adds a lightweight 2-layer bidirectional Transformer (`475K` params, dropped at inference!) on masked `mu_masked` so masked vowels get full left+right context while keeping the tokenizer 100% strictly causal at inference. | [2zdns37r](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/2zdns37r) |
+| `exp7_maskonly_mfcc` | 0 | **100% Masked-Only (`clean_weight=0.0`)** on `CMVN-MFCC K=100` + bidir masked head + speaker branch (`λ=3.0`). | [ckn7blkb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ckn7blkb) |
+| `exp7_maskonly_iter2` | 0 | **100% Masked-Only (`clean_weight=0.0`)** on `Iter-2 K=256` + bidir masked head + speaker branch (`λ=3.0`) — tests breaking past the `24%` floor directly. | [ds99t6hq](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ds99t6hq) |
+| `exp7_self_hubert_plain` | 1 | **Self-Trained 15.8M Mini-HuBERT Distillation (`λ=25.0`, NO speaker branch):** Exact unmodified Pocket TTS architecture (100% identical to Run B WavLM!), replacing 300M WavLM-Large with our 29-min self-trained Mini-HuBERT. | [rg6fibh0](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/rg6fibh0) |
+| `exp7_self_hubert_spk` | 1 | **Self-Trained 15.8M Mini-HuBERT Distillation (`λ=25.0`) + Speaker Branch:** Combines our self-trained teacher with the dedicated decoder speaker branch. | [yhytkvjk](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/yhytkvjk) |
 
 ---
 

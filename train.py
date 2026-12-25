@@ -36,6 +36,7 @@ from losses import (
     CPCLoss,
     Iter2KMeansLoss,
     MaskedEMAPredictionLoss,
+    MiniHuBERTDistillLoss,
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
     VoiceShiftContrastiveLoss,
@@ -156,6 +157,9 @@ def measure_encoder_grad_norms(
             cpc_in = out["h_pre_tr"].float() if use_pre_tr else mu
             aux_loss = args.lambda_cpc * aux_module(cpc_in)
         elif mode == "wavlm":
+            assert aux_module is not None
+            aux_loss = args.lambda_wavlm * aux_module(mu, x_sub)
+        elif mode == "mini_hubert":
             assert aux_module is not None
             aux_loss = args.lambda_wavlm * aux_module(mu, x_sub)
         elif mode == "vshift":
@@ -280,6 +284,7 @@ def build_argparser() -> argparse.ArgumentParser:
             "iter2_kmeans",
             "iter2_demean",
             "iter2_vshift",
+            "mini_hubert",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -334,7 +339,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-cluster", type=float, default=1.0)
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
     p.add_argument("--iter2-kmeans-path", type=str, default="/dev/shm/abx_data/iter2_kmeans256.pt")
-    p.add_argument("--bidir-mask-head", action="store_true", help="Training-only 2-layer bidirectional Transformer head for masked Iter-2 prediction")
+    p.add_argument("--mini-hubert-path", type=str, default="/dev/shm/abx_data/mini_hubert/mini_hubert_iter2.pt")
+    p.add_argument("--clean-weight", type=float, default=0.5, help="Weight on unmasked cluster CE (0.0 = 100% masked-only HuBERT)")
+    p.add_argument("--bidir-mask-head", action="store_true", help="Training-only 2-layer bidirectional Transformer head for masked cluster prediction")
 
     # Logging, eval & device
     p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -458,8 +465,10 @@ def main():
             latent_dim=cfg.latent_dim,
             sample_rate=cfg.sample_rate,
             frame_size=model.frame_size,
+            clean_weight=args.clean_weight,
+            bidir_mask_head=args.bidir_mask_head,
         ).to(device)
-        aux_params = list(aux_module.classifier.parameters())
+        aux_params = aux_module.trainable_parameters()
     elif args.mode == "kmeans_vshift":
         set_seed(args.seed + 6006)
         km = CMVNMFCCKMeansLoss(
@@ -467,16 +476,19 @@ def main():
             latent_dim=cfg.latent_dim,
             sample_rate=cfg.sample_rate,
             frame_size=model.frame_size,
+            clean_weight=args.clean_weight,
+            bidir_mask_head=args.bidir_mask_head,
         ).to(device)
         vs = VoiceShiftCosineLoss(max_offset_frames=12, frame_size=model.frame_size).to(device)
         aux_module = nn.ModuleDict({"km": km, "vs": vs})
-        aux_params = list(km.classifier.parameters())
+        aux_params = km.trainable_parameters()
     elif args.mode in ("iter2_kmeans", "iter2_demean"):
         set_seed(args.seed + 7007)
         aux_module = Iter2KMeansLoss(
             centroids_path=args.iter2_kmeans_path,
             latent_dim=cfg.latent_dim,
             frame_size=model.frame_size,
+            clean_weight=args.clean_weight,
             bidir_mask_head=args.bidir_mask_head,
         ).to(device)
         aux_params = aux_module.trainable_parameters()
@@ -486,11 +498,19 @@ def main():
             centroids_path=args.iter2_kmeans_path,
             latent_dim=cfg.latent_dim,
             frame_size=model.frame_size,
+            clean_weight=args.clean_weight,
             bidir_mask_head=args.bidir_mask_head,
         ).to(device)
         vs = VoiceShiftCosineLoss(max_offset_frames=12, frame_size=model.frame_size).to(device)
         aux_module = nn.ModuleDict({"km": km, "vs": vs})
         aux_params = km.trainable_parameters()
+    elif args.mode == "mini_hubert":
+        set_seed(args.seed + 9009)
+        aux_module = MiniHuBERTDistillLoss(
+            ckpt_path=args.mini_hubert_path,
+            latent_dim=cfg.latent_dim,
+        ).to(device)
+        aux_params = aux_module.trainable_parameters()
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -711,6 +731,12 @@ def main():
                 l_aux_weighted = args.lambda_wavlm * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {"wavlm_cos_sim": round(1.0 - float(l_aux_raw.item()), 4)}
+            elif args.mode == "mini_hubert":
+                assert aux_module is not None
+                l_aux_raw = aux_module(mu, wav)
+                l_aux_weighted = args.lambda_wavlm * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {"hubert_cos_sim": round(1.0 - float(l_aux_raw.item()), 4)}
             elif args.mode == "vshift":
                 assert aux_module is not None
                 l_aux_raw, v_m = aux_module.forward_with_metrics(mu, wav, ema_model, use_amp=use_amp)

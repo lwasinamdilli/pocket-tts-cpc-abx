@@ -56,7 +56,7 @@ def main():
         "--grid",
         type=str,
         default="4run",
-        choices=["3run", "4run", "cpc-fixes", "exp3-fixes", "exp4-clustering", "exp5-iter2", "exp6-scale"],
+        choices=["3run", "4run", "cpc-fixes", "exp3-fixes", "exp4-clustering", "exp5-iter2", "exp6-scale", "exp7-breakthrough"],
         help=(
             "3run: A+B on GPU0, C on GPU1. "
             "4run: A+B on GPU0, C(0.1)+C(0.3) on GPU1. "
@@ -64,11 +64,13 @@ def main():
             "exp3-fixes: Voice-shift, De-mean+SpeakerBranch, Masked-EMA, combo (exp3). "
             "exp4-clustering: Non-contrastive vshift, BEST-RQ, CMVN-MFCC k-means, combo (exp4). "
             "exp5-iter2: Matched 6k WavLM + 3 teacher-free HuBERT Iter-2 runs (exp5). "
-            "exp6-scale: Scaled 20k WavLM vs Iter-2 (lam=1, lam=3, lam=3+bidir masked head)."
+            "exp6-scale: Scaled 20k WavLM vs Iter-2 (exp6). "
+            "exp7-breakthrough: 100% masked-only (MFCC & Iter2) + self-trained 15M Mini-HuBERT distillation (plain & +speaker-branch)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
     p.add_argument("--iter2-kmeans-path", type=str, default="/dev/shm/abx_data/iter2_kmeans256.pt")
+    p.add_argument("--mini-hubert-path", type=str, default="/dev/shm/abx_data/mini_hubert/mini_hubert_iter2.pt")
     p.add_argument("--init-checkpoint", type=str, default=None, help="Reuse an existing shared init checkpoint")
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--eval-at-zero", action="store_true")
@@ -109,7 +111,71 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp6-scale":
+    if args.grid == "exp7-breakthrough":
+        km1_path = Path(args.kmeans_path)
+        km2_path = Path(args.iter2_kmeans_path)
+        mh_path = Path(args.mini_hubert_path)
+        assert mh_path.exists(), f"Missing self-trained Mini-HuBERT at {mh_path}"
+        jobs = [
+            {
+                "name": "exp7_maskonly_mfcc",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "cmvn_kmeans",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "3.0",
+                    "--clean-weight",
+                    "0.0",
+                    "--bidir-mask-head",
+                    "--kmeans-path",
+                    str(km1_path),
+                ],
+            },
+            {
+                "name": "exp7_maskonly_iter2",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "iter2_kmeans",
+                    "--speaker-branch",
+                    "--lambda-cluster",
+                    "3.0",
+                    "--clean-weight",
+                    "0.0",
+                    "--bidir-mask-head",
+                    "--iter2-kmeans-path",
+                    str(km2_path),
+                ],
+            },
+            {
+                "name": "exp7_self_hubert_plain",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "mini_hubert",
+                    "--lambda-wavlm",
+                    "25.0",
+                    "--mini-hubert-path",
+                    str(mh_path),
+                ],
+            },
+            {
+                "name": "exp7_self_hubert_spk",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "mini_hubert",
+                    "--speaker-branch",
+                    "--lambda-wavlm",
+                    "25.0",
+                    "--mini-hubert-path",
+                    str(mh_path),
+                ],
+            },
+        ]
+    elif args.grid == "exp6-scale":
         km2_path = Path(args.iter2_kmeans_path)
         assert km2_path.exists(), f"Missing Iter-2 codebook at {km2_path}"
         jobs = [

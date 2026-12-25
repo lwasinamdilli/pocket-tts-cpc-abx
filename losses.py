@@ -963,6 +963,10 @@ class CMVNMFCCKMeansLoss(nn.Module):
         sample_rate: int = 24000,
         mask_prob: float = 0.40,
         frame_size: int = 1920,
+        clean_weight: float = 0.5,
+        bidir_mask_head: bool = False,
+        bidir_dim: int = 128,
+        bidir_layers: int = 2,
     ):
         super().__init__()
         ckpt = torch.load(centroids_path, map_location="cpu", weights_only=False)
@@ -970,11 +974,44 @@ class CMVNMFCCKMeansLoss(nn.Module):
         self.num_clusters = centroids.shape[0]
         self.mask_prob = mask_prob
         self.frame_size = frame_size
+        self.clean_weight = clean_weight
+        self.bidir_mask_head = bidir_mask_head
 
         self.extractor = CMVNMFCCExtractor(sample_rate=sample_rate, frame_size=frame_size)
         self.register_buffer("centroids", centroids)
         self.register_buffer("c_norm", centroids.pow(2).sum(dim=-1))
         self.classifier = nn.Linear(latent_dim, self.num_clusters)
+
+        if bidir_mask_head:
+            enc_layer = nn.TransformerEncoderLayer(
+                d_model=bidir_dim,
+                nhead=4,
+                dim_feedforward=bidir_dim * 4,
+                dropout=0.0,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.bidir_in = nn.Linear(latent_dim, bidir_dim)
+            self.bidir_tr = nn.TransformerEncoder(enc_layer, num_layers=bidir_layers)
+            self.bidir_out = nn.Linear(bidir_dim, self.num_clusters)
+            self.bidir_pos = nn.Parameter(torch.randn(1, 256, bidir_dim) * 0.02)
+        else:
+            self.bidir_in = None
+            self.bidir_tr = None
+            self.bidir_out = None
+            self.bidir_pos = None
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        params = list(self.classifier.parameters())
+        if self.bidir_mask_head:
+            assert self.bidir_in is not None and self.bidir_tr is not None
+            assert self.bidir_out is not None and self.bidir_pos is not None
+            params += list(self.bidir_in.parameters())
+            params += list(self.bidir_tr.parameters())
+            params += list(self.bidir_out.parameters())
+            params.append(self.bidir_pos)
+        return params
 
     @torch.no_grad()
     def extract_targets(self, wav_24k: torch.Tensor) -> torch.Tensor:
@@ -1002,20 +1039,35 @@ class CMVNMFCCKMeansLoss(nn.Module):
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp and device.type == "cuda"):
             mu_masked, _ = online_model.encode_posterior(wav_masked)
-        logits_masked = self.classifier(mu_masked.float())
-        logits_clean = self.classifier(mu_clean.float())
+        mu_masked_f = mu_masked.float()
+        if self.bidir_mask_head:
+            assert self.bidir_in is not None and self.bidir_tr is not None
+            assert self.bidir_out is not None and self.bidir_pos is not None
+            h_bi = self.bidir_in(mu_masked_f) + self.bidir_pos[:, :T, :]
+            h_bi = self.bidir_tr(h_bi)
+            logits_masked = self.bidir_out(h_bi)
+        else:
+            logits_masked = self.classifier(mu_masked_f)
 
         loss_mask = F.cross_entropy(logits_masked[mask], targets[mask])
-        loss_clean = F.cross_entropy(logits_clean.reshape(-1, self.num_clusters), targets.reshape(-1))
-        total = loss_mask + 0.5 * loss_clean
+        if self.clean_weight > 0.0:
+            logits_clean = self.classifier(mu_clean.float())
+            loss_clean = F.cross_entropy(logits_clean.reshape(-1, self.num_clusters), targets.reshape(-1))
+            total = loss_mask + self.clean_weight * loss_clean
+            with torch.no_grad():
+                acc_clean = (logits_clean.argmax(dim=-1) == targets).float().mean().item()
+                lc_val = float(loss_clean.item())
+        else:
+            total = loss_mask
+            acc_clean = 0.0
+            lc_val = 0.0
 
         with torch.no_grad():
             acc_mask = (logits_masked[mask].argmax(dim=-1) == targets[mask]).float().mean().item()
-            acc_clean = (logits_clean.argmax(dim=-1) == targets).float().mean().item()
             uniq = int(targets.unique().numel())
         metrics = {
             "km_loss_mask": round(float(loss_mask.item()), 4),
-            "km_loss_clean": round(float(loss_clean.item()), 4),
+            "km_loss_clean": round(lc_val, 4),
             "km_mask_acc": round(100.0 * acc_mask, 2),
             "km_clean_acc": round(100.0 * acc_clean, 2),
             "km_batch_codes": uniq,
@@ -1046,6 +1098,7 @@ class Iter2KMeansLoss(nn.Module):
         latent_dim: int = 32,
         mask_prob: float = 0.40,
         frame_size: int = 1920,
+        clean_weight: float = 0.5,
         bidir_mask_head: bool = False,
         bidir_dim: int = 128,
         bidir_layers: int = 2,
@@ -1058,6 +1111,7 @@ class Iter2KMeansLoss(nn.Module):
         self.num_clusters = centroids.shape[0]
         self.mask_prob = mask_prob
         self.frame_size = frame_size
+        self.clean_weight = clean_weight
         self.bidir_mask_head = bidir_mask_head
 
         t_path = iter1_ckpt or km_ckpt["iter1_ckpt"]
@@ -1153,21 +1207,82 @@ class Iter2KMeansLoss(nn.Module):
         else:
             logits_masked = self.classifier(mu_masked_f)
 
-        logits_clean = self.classifier(mu_clean.float())
-
         loss_mask = F.cross_entropy(logits_masked[mask], targets[mask])
-        loss_clean = F.cross_entropy(logits_clean.reshape(-1, self.num_clusters), targets.reshape(-1))
-        total = loss_mask + 0.5 * loss_clean
+        if self.clean_weight > 0.0:
+            logits_clean = self.classifier(mu_clean.float())
+            loss_clean = F.cross_entropy(logits_clean.reshape(-1, self.num_clusters), targets.reshape(-1))
+            total = loss_mask + self.clean_weight * loss_clean
+            with torch.no_grad():
+                acc_clean = (logits_clean.argmax(dim=-1) == targets).float().mean().item()
+                lc_val = float(loss_clean.item())
+        else:
+            total = loss_mask
+            acc_clean = 0.0
+            lc_val = 0.0
 
         with torch.no_grad():
             acc_mask = (logits_masked[mask].argmax(dim=-1) == targets[mask]).float().mean().item()
-            acc_clean = (logits_clean.argmax(dim=-1) == targets).float().mean().item()
             uniq = int(targets.unique().numel())
         metrics = {
             "iter2_loss_mask": round(float(loss_mask.item()), 4),
-            "iter2_loss_clean": round(float(loss_clean.item()), 4),
+            "iter2_loss_clean": round(lc_val, 4),
             "iter2_mask_acc": round(100.0 * acc_mask, 2),
             "iter2_clean_acc": round(100.0 * acc_clean, 2),
             "iter2_batch_codes": uniq,
         }
         return total, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 7: Self-Trained Teacher-Free Mini-HuBERT Cosine Distillation
+# ---------------------------------------------------------------------------
+
+class MiniHuBERTDistillLoss(nn.Module):
+    """Exact Pocket TTS cosine distillation using our own 15M self-trained Mini-HuBERT.
+
+    Zero pretrained external models, zero external data (trained from scratch on train-clean-100):
+      - Extracts 50 Hz layer-6 features from frozen self-trained MiniHuBERT
+      - Non-causal average pool (k=8, s=4) -> 12.5 Hz (exact same pooling as WavLM in Moshi!)
+      - Trainable Linear(32 -> 384) + cosine distance (1 - cos_sim).mean()
+    """
+
+    def __init__(self, ckpt_path: str, latent_dim: int = 32):
+        super().__init__()
+        from train_mini_hubert import MiniHuBERT
+
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        self.extract_layer = int(ckpt.get("extract_layer", 6))
+        self.teacher = MiniHuBERT(
+            d_model=int(ckpt["d_model"]),
+            nhead=int(ckpt["nhead"]),
+            num_layers=int(ckpt["num_layers"]),
+            num_clusters=int(ckpt["num_clusters"]),
+        )
+        self.teacher.load_state_dict(ckpt["model"])
+        self.teacher.eval()
+        for p in self.teacher.parameters():
+            p.requires_grad_(False)
+        self.proj = nn.Linear(latent_dim, int(ckpt["d_model"]))
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.teacher.eval()
+        return self
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return list(self.proj.parameters())
+
+    @torch.no_grad()
+    def extract_target(self, wav_24k: torch.Tensor, target_frames: int) -> torch.Tensor:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=wav_24k.is_cuda):
+            t = self.teacher.extract_12hz(
+                wav_24k, target_frames=target_frames, extract_layer=self.extract_layer
+            ).float()
+        # Per-utterance CMVN strips residual constant speaker offset from teacher targets
+        return (t - t.mean(dim=1, keepdim=True)) / t.std(dim=1, keepdim=True).clamp_min(1e-5)
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        target = self.extract_target(wav_24k, target_frames=mu.shape[1])
+        pred = self.proj(mu)
+        cos = F.cosine_similarity(pred, target, dim=-1)
+        return (1.0 - cos).mean()
