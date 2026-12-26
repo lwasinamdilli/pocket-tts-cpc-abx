@@ -1430,3 +1430,89 @@ class MaskedContextMFCCLoss(nn.Module):
             "ctx_acc": round(100.0 * acc, 2),
         }
         return loss, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 9: True Pocket-TTS CPC (mu_t -> 50 Hz local h_conv, zero RoPE clock!)
+# ---------------------------------------------------------------------------
+
+class MuToHConv50CPCLoss(nn.Module):
+    """Single-stage, zero-teacher, zero-cluster CPC wired correctly to Pocket TTS.
+
+    Fixes all 3 root causes of Exp 1-2 CPC failure:
+      1. Context = Pocket TTS's own 32-D bottleneck `mu_t` (after causal Transformer);
+         Targets = local `SEANetEncoder` features `h_conv` pooled 4x to 50 Hz (20 ms/frame)
+         BEFORE `encoder_transformer` (PosR^2 = 0.000 -> RoPE clock cheat impossible!).
+      2. Predicts future 50 Hz frames `k in (2, 3, 4, 5)` (+20..100 ms strictly past
+         SEANetEncoder's 20 ms receptive field -> 0.000e+00 overlap, right inside the
+         28-75% intra-phoneme window).
+      3. Strictly same-clip (same-speaker) negatives on per-clip CMVN-normalized `z_50`
+         with +-2 frame exclusion around the positive (zero speaker-ID shortcut, zero
+         adjacent same-phoneme false negatives).
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        conv_dim: int = 512,
+        offsets_50hz: tuple[int, ...] = (2, 3, 4, 5),
+        temperature: float = 0.1,
+        exclude_radius: int = 2,
+    ):
+        super().__init__()
+        self.offsets = offsets_50hz
+        self.temperature = temperature
+        self.exclude_radius = exclude_radius
+        self.heads = nn.ModuleList(
+            [nn.Linear(latent_dim, conv_dim, bias=False) for _ in offsets_50hz]
+        )
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, h_conv: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        # mu: [B, T, 32] (12.5 Hz), h_conv: [B, 512, 16*T] (200 Hz)
+        B, T, _ = mu.shape
+        device = mu.device
+        # Pool 200 Hz -> 50 Hz (20 ms/frame): [B, 4*T, 512]
+        z50 = F.avg_pool1d(h_conv.float(), kernel_size=4, stride=4).transpose(1, 2)
+        # Per-clip CMVN strips constant clip DC/speaker bias before unit-sphere norm
+        z50 = (z50 - z50.mean(dim=1, keepdim=True)) / z50.std(dim=1, keepdim=True).clamp_min(1e-5)
+        # Skip first 4 frames (80 ms) to avoid zero-padded edge conv frames
+        cands = F.normalize(z50[:, 4:, :], dim=-1)  # [B, C, 512], C = 4*T - 4
+        C = cands.shape[1]
+
+        # Valid query frames t = 1 .. T - 3 (guarantees 4*t + 3 + max_k < 4*T for max_k <= 8)
+        max_k = max(self.offsets)
+        t_end = T - ((max_k + 3) // 4)  # for max_k=5 -> T - 2 -> t in [1..T-3]
+        q_mu = mu[:, 1:t_end, :].float()  # [B, Q, 32]
+        Q = q_mu.shape[1]
+        t_idx = torch.arange(1, t_end, device=device)  # [Q]
+        c_idx = torch.arange(C, device=device)[None, :]  # [1, C]
+
+        losses = []
+        metrics: dict[str, float] = {}
+        cands_t = cands.transpose(1, 2)  # [B, 512, C]
+
+        for head, k in zip(self.heads, self.offsets):
+            query = F.normalize(head(q_mu), dim=-1)  # [B, Q, 512]
+            logits = (query @ cands_t) / self.temperature  # [B, Q, C]
+            # Target 50 Hz index is 4*t + 3 + k; in `cands` (offset by 4) it is 4*t + k - 1
+            pos = 4 * t_idx + k - 1  # [Q]
+            if self.exclude_radius > 0:
+                dist = (c_idx - pos[:, None]).abs()
+                excl_mask = (dist > 0) & (dist <= self.exclude_radius)  # [Q, C]
+                logits = logits.masked_fill(excl_mask.unsqueeze(0), -1e4)
+
+            flat_logits = logits.reshape(B * Q, C)
+            flat_labels = pos.repeat(B)
+            loss_k = F.cross_entropy(flat_logits, flat_labels)
+            losses.append(loss_k)
+            with torch.no_grad():
+                acc_k = (flat_logits.argmax(dim=-1) == flat_labels).float().mean().item()
+                metrics[f"cpc50_acc_k{k}"] = round(100.0 * acc_k, 2)
+                metrics[f"cpc50_loss_k{k}"] = round(float(loss_k.item()), 4)
+
+        total = torch.stack(losses).mean()
+        eff_choices = C - 2 * self.exclude_radius
+        metrics["cpc50_mi_nats"] = round(math.log(max(eff_choices, 2)) - float(total.item()), 4)
+        return total, metrics

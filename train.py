@@ -39,6 +39,7 @@ from losses import (
     MaskedContextNCELoss,
     MaskedEMAPredictionLoss,
     MiniHuBERTDistillLoss,
+    MuToHConv50CPCLoss,
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
     VoiceShiftContrastiveLoss,
@@ -49,7 +50,15 @@ from losses import (
     hinge_gen_loss,
 )
 from mimi_vae import MimiVAEConfig, PocketMimiVAE, count_params
-from speech_rank import SpeechRankLoss
+from speech_rank import SpeechRankLoss, SpeechRankXSpkLoss
+
+
+def _count_triples(triples) -> int:
+    if triples is None:
+        return 0
+    if isinstance(triples, tuple):
+        return sum(int(len(t)) for t in triples)
+    return int(len(triples))
 
 
 def set_seed(seed: int) -> None:
@@ -121,7 +130,10 @@ def measure_encoder_grad_norms(
 ) -> dict[str, float]:
     """Non-destructively measure ||grad_enc(codec_loss)||, ||grad_enc(weighted_aux)||, and their cosine alignment."""
     # Cap micro-batch to 4 items (except speech_rank modes which need full micro-batch speakers)
-    use_rank = mode in ("speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank")
+    use_rank = mode in (
+        "speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank",
+        "rank_xspk", "cpc50_rank_xspk",
+    )
     x_sub = x if use_rank else x[: min(4, x.shape[0])]
     enc_params = model.encoder_parameters()
     model.zero_grad(set_to_none=True)
@@ -130,7 +142,7 @@ def measure_encoder_grad_norms(
 
     use_amp = args.bf16 and x_sub.is_cuda
     use_pre_tr = mode == "cpc" and args.cpc_target == "pre_tr"
-    need_h_conv = mode in ("rank_ctx_nce", "rank_ctx_mfcc")
+    need_h_conv = mode in ("rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
         out = model(x_sub, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv)
     x_hat = out["x_hat"].float()
@@ -222,10 +234,20 @@ def measure_encoder_grad_norms(
                 + args.lambda_vshift_cos * v_l
                 + args.lambda_demean * mu.mean(dim=1).pow(2).mean()
             )
-        elif mode == "speech_rank":
+        elif mode == "speech_rank" or mode == "rank_xspk":
             assert isinstance(aux_module, SpeechRankLoss)
             triples = rank_triples if rank_triples is not None else aux_module.mine(x_sub, speakers)
             aux_loss = max(rank_lambda_now, 1.0) * aux_module.rank(mu, triples)
+        elif mode == "cpc50":
+            assert isinstance(aux_module, MuToHConv50CPCLoss)
+            l_c50, _ = aux_module.forward_with_metrics(mu, out["h_conv"])
+            aux_loss = args.lambda_cpc50 * l_c50
+        elif mode == "cpc50_rank_xspk":
+            assert isinstance(aux_module, nn.ModuleDict)
+            triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
+            l_r = aux_module["rank"].rank(mu, triples)
+            l_c50, _ = aux_module["cpc50"].forward_with_metrics(mu, out["h_conv"])
+            aux_loss = rank_lambda_now * l_r + args.lambda_cpc50 * l_c50
         elif mode == "rank_ctx_nce":
             assert isinstance(aux_module, nn.ModuleDict)
             triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
@@ -320,6 +342,9 @@ def build_argparser() -> argparse.ArgumentParser:
             "rank_ctx_nce",
             "rank_ctx_mfcc",
             "hubert_rank",
+            "cpc50",
+            "rank_xspk",
+            "cpc50_rank_xspk",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -384,7 +409,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--rank-warmup", type=int, default=500)
     p.add_argument("--rank-ramp", type=int, default=500)
     p.add_argument("--rank-target-ratio", type=float, default=0.10, help="Target rank/codec grad norm ratio after warmup")
+    p.add_argument("--rank-min-lambda", type=float, default=0.5, help="Lower clamp for auto-calibrated lambda_rank")
     p.add_argument("--lambda-ctx", type=float, default=0.5)
+    p.add_argument("--lambda-cpc50", type=float, default=0.5, help="Weight on MuToHConv50CPCLoss (Exp 9)")
+    p.add_argument("--rank-hard-weight", type=float, default=0.5, help="Share of hard cross-spk-pos vs same-spk-neg triples")
 
     # Logging, eval & device
     p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -590,6 +618,34 @@ def main():
         ).to(device)
         aux_module = nn.ModuleDict({"rank": rk, "hubert": mh})
         aux_params = mh.trainable_parameters()
+    elif args.mode == "cpc50":
+        set_seed(args.seed + 9404)
+        aux_module = MuToHConv50CPCLoss(
+            latent_dim=cfg.latent_dim, conv_dim=cfg.dimension, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+    elif args.mode == "rank_xspk":
+        aux_module = SpeechRankXSpkLoss(
+            threshold=args.rank_threshold,
+            margin=args.rank_margin,
+            draws=args.rank_draws,
+            hard_draws=64,
+            hard_weight=args.rank_hard_weight,
+        ).to(device)
+    elif args.mode == "cpc50_rank_xspk":
+        set_seed(args.seed + 9505)
+        rk = SpeechRankXSpkLoss(
+            threshold=args.rank_threshold,
+            margin=args.rank_margin,
+            draws=args.rank_draws,
+            hard_draws=64,
+            hard_weight=args.rank_hard_weight,
+        ).to(device)
+        c50 = MuToHConv50CPCLoss(
+            latent_dim=cfg.latent_dim, conv_dim=cfg.dimension, temperature=args.cpc_temp
+        ).to(device)
+        aux_module = nn.ModuleDict({"rank": rk, "cpc50": c50})
+        aux_params = list(c50.parameters())
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -601,7 +657,10 @@ def main():
     opt_d = torch.optim.AdamW(disc.parameters(), lr=args.lr, betas=(0.5, 0.9), weight_decay=0.0)
 
     # Deterministic crop dataset (exact same order & crops across A, B, C)
-    use_rank_mode = args.mode in ("speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank")
+    use_rank_mode = args.mode in (
+        "speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank",
+        "rank_xspk", "cpc50_rank_xspk",
+    )
     split_dir = Path(args.data_dir) / "LibriSpeech" / args.train_split
     dataset = DeterministicCropDataset(
         split_dir=split_dir,
@@ -727,7 +786,7 @@ def main():
     rank_sampling_gen = torch.Generator(device=device).manual_seed(args.seed + 1000)
     rank_target_lambda: float | None = None
     rank_calib_ratios: list[float] = []
-    need_h_conv = args.mode in ("rank_ctx_nce", "rank_ctx_mfcc")
+    need_h_conv = args.mode in ("rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk")
 
     for step in range(1, args.steps + 1):
         # Update cosine LR
@@ -762,7 +821,7 @@ def main():
         # SpeechRank warmup (steps 1..rank_warmup), calibration at step rank_warmup, ramp over rank_ramp
         rank_lambda_now = 0.0
         if use_rank_mode:
-            if args.rank_warmup - 4 <= step <= args.rank_warmup and micro_triples[0] is not None and len(micro_triples[0]) > 0:
+            if args.rank_warmup - 4 <= step <= args.rank_warmup and _count_triples(micro_triples[0]) > 0:
                 # Calibrate codec / rank grad norm ratio over the last 5 warmup steps
                 c_diag = measure_encoder_grad_norms(
                     model, ema_model, disc, mel_fn, rk_mod, "speech_rank",
@@ -774,7 +833,7 @@ def main():
                 if step == args.rank_warmup:
                     if rank_calib_ratios:
                         med = sorted(rank_calib_ratios)[len(rank_calib_ratios) // 2]
-                        rank_target_lambda = float(max(0.5, min(50.0, args.rank_target_ratio * med)))
+                        rank_target_lambda = float(max(args.rank_min_lambda, min(50.0, args.rank_target_ratio * med)))
                     else:
                         rank_target_lambda = 5.0
                     print(
@@ -786,6 +845,9 @@ def main():
             if step > args.rank_warmup and rank_target_lambda is not None:
                 ramp_frac = min(1.0, (step - args.rank_warmup) / max(1, args.rank_ramp))
                 rank_lambda_now = rank_target_lambda * ramp_frac
+
+        # Linear warmup ramp for cpc50 (prevents 90x step-1 grad spike from F.normalize on tiny init mu)
+        cpc50_lambda_now = args.lambda_cpc50 * min(1.0, step / max(1, args.warmup_steps))
 
         # Optional periodic encoder gradient norm diagnostic (on first micro-batch)
         gn_diag: dict[str, float] | None = None
@@ -874,7 +936,7 @@ def main():
                 l_aux_weighted = args.lambda_wavlm * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {"hubert_cos_sim": round(1.0 - float(l_aux_raw.item()), 4)}
-            elif args.mode == "speech_rank":
+            elif args.mode in ("speech_rank", "rank_xspk"):
                 assert isinstance(aux_module, SpeechRankLoss)
                 triples = micro_triples[mb_i]
                 assert triples is not None
@@ -883,7 +945,29 @@ def main():
                 if mb_i == 0:
                     aux_extra = {
                         "rank_loss": round(float(l_aux_raw.item()), 4),
-                        "rank_triples": int(len(triples)),
+                        "rank_triples": _count_triples(triples),
+                        "rank_lambda": round(rank_lambda_now, 4),
+                    }
+            elif args.mode == "cpc50":
+                assert isinstance(aux_module, MuToHConv50CPCLoss)
+                l_aux_raw, c50_m = aux_module.forward_with_metrics(mu, out["h_conv"])
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**c50_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "cpc50_rank_xspk":
+                assert isinstance(aux_module, nn.ModuleDict)
+                triples = micro_triples[mb_i]
+                assert triples is not None
+                l_r = aux_module["rank"].rank(mu, triples)
+                l_c50, c50_m = aux_module["cpc50"].forward_with_metrics(mu, out["h_conv"])
+                l_aux_raw = l_c50
+                l_aux_weighted = cpc50_lambda_now * l_c50 + (rank_lambda_now * l_r if rank_lambda_now > 0.0 else 0.0)
+                if mb_i == 0:
+                    aux_extra = {
+                        **c50_m,
+                        "cpc50_lambda": round(cpc50_lambda_now, 4),
+                        "rank_loss": round(float(l_r.item()), 4),
+                        "rank_triples": _count_triples(triples),
                         "rank_lambda": round(rank_lambda_now, 4),
                     }
             elif args.mode == "rank_ctx_nce":

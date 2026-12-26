@@ -66,10 +66,11 @@ def main():
             "exp6-scale",
             "exp7-breakthrough",
             "exp8-rank",
+            "exp9-true-cpc",
         ],
         help=(
-            "3run..exp7-breakthrough: previous grids. "
-            "exp8-rank: SpeechRankLoss alone, Joint Rank+Context(NCE), Joint Rank+Context(MFCC), Self-HuBERT+Rank."
+            "3run..exp8-rank: previous grids. "
+            "exp9-true-cpc: 100% single-stage zero-teacher zero-cluster True 50Hz CPC + Hard Cross-Spk SpeechRank."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -115,7 +116,67 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp8-rank":
+    if args.grid == "exp9-true-cpc":
+        jobs = [
+            {
+                "name": "exp9_cpc50_plain",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "cpc50",
+                    "--lambda-cpc50",
+                    "0.5",
+                ],
+            },
+            {
+                "name": "exp9_cpc50_spk",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "cpc50",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.5",
+                ],
+            },
+            {
+                "name": "exp9_rank_hard_xspk_spk",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "rank_xspk",
+                    "--speaker-branch",
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-target-ratio",
+                    "0.10",
+                    "--rank-min-lambda",
+                    "2.0",
+                ],
+            },
+            {
+                "name": "exp9_cpc50_plus_rank_xspk",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "cpc50_rank_xspk",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.25",
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-target-ratio",
+                    "0.10",
+                    "--rank-min-lambda",
+                    "3.0",
+                ],
+            },
+        ]
+    elif args.grid == "exp8-rank":
         km1_path = Path(args.kmeans_path)
         mh_path = Path(args.mini_hubert_path)
         assert mh_path.exists(), f"Missing self-trained Mini-HuBERT at {mh_path}"

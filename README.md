@@ -22,7 +22,8 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 5 (Iter-2 vs. Matched 6k WavLM)** | **HuBERT Iter-2 (`K=256`) + Speaker Branch** | **`23.51%`** *(6k)* (`25.02%` @ 2k) | **`18.01%`** | **`0.771 / 0.848`** | **New best teacher-free ABX (`23.51%`) + massively beat matched WavLM-6k on STOI (`0.771` vs `0.706`), SpkSim (`0.848` vs `0.783`), and Mel (`0.337` vs `0.379`).** Matched WavLM-6k hit `19.10%` ABX (trading off audio quality). |
 | **Exp 6 (Stopped @ 8k — Ceiling Diagnosis)** | Iter-2 (`λ=1`, `λ=3`, `λ=3` + Bidir Head) vs. **WavLM-20k** | `24.00%` *(6k–8k)* | `18.44%` | `0.740 / 0.815` | **Crucial finding:** Scaling + `λ=3` + bidir head ALL hit an exact `~24.0%` floor (= the ABX of their `23.97%` Iter-1 labeler!) because `0.5×` unmasked loss memorized noisy labels. WavLM-20k plunged to **`17.19%`** @ 8k. |
 | **Exp 7 (Self-Trained Mini-HuBERT)** | **15.8M Mini-HuBERT Distill** *(unmodified Pocket TTS / +SpkBranch)* | **`22.50%`** *(6k)* (`22.65%` plain) | **`14.40%`** | **`0.710 / 0.861`** | **Beat 300M WavLM-6k on within-ABX (`14.40%` vs `15.81%`), STOI, SpkSim (`0.861` vs `0.783`), and Mel (`0.355` vs `0.379`) on plain unmodified Pocket TTS!** Only gap left is speaker gap (`8.25%` vs `3.29%`). Direct masked-only on codec failed (`30.5%–31.0%`). |
-| **Exp 8 (Live Now — SpeechRank + Joint Context)** | **`SpeechRankLoss`** (solo / +Leak-Free Masked Context / +Mini-HuBERT) | *running…* | *running…* | *running…* | Directly targets speaker invariance via zero-parameter cross-speaker spectral ranking (`SpeechRankLoss`), both standalone, paired with leak-free masked context prediction (`InfoNCE` & `MFCC`), and paired with Exp 7's `14.40%`-within Mini-HuBERT winner. |
+| **Exp 8 (SpeechRank + Joint Context)** | **Mini-HuBERT + `SpeechRank`** *(2-stage self-trained)* / **`SpeechRank` solo** *(0 params, 0 clusters, 0 teacher!)* | **`21.94%`** *(6k)* / **`23.93%`** *(solo)* | **`14.38%`** / **`16.45%`** | **`0.712 / 0.844`** / **`0.733 / 0.856`** | **First teacher-free run to break 22% (`21.94%`)!** Even crazier: **`exp8_rank_only` hit `16.45% / 23.93%` + `SpkSim 0.856` with ZERO params, ZERO clusters, ZERO teacher.** Forensic probes revealed why Exp 1–2 CPC failed (backwards wiring + 12.5 Hz timescale) and why `SpeechRank` kept a `7.5%` speaker gap (`near` & `far` share Speaker 2). |
+| **Exp 9 (Live Now — True 50 Hz CPC & Hard X-Spk Rank)** | **True Pocket-TTS CPC (`μ → 50 Hz h_conv`)** & **Hard Cross-Spk `SpeechRank`** *(100% single-stage, 0 teacher, 0 clusters)* | *running…* | *running…* | *running…* | Fixes all 3 CPC bugs (`μ_t` predicts strictly future 50 Hz `h_conv` at `+20..100 ms`, `PosR²=0.000`, same-clip negs) and adds speaker-stripping hard triples (`near ∈ S2` vs `far ∈ S1`) + `--speaker-branch`. |
 
 ---
 
@@ -192,45 +193,40 @@ Then we ran 4 matched 6,000-step Pocket TTS runs (2 per A100, same `init_codec_s
 
 ---
 
-### Experiment 8 (Running Live — 6,000 Steps) — Cross-Speaker Acoustic Ranking (`SpeechRankLoss`) & Leak-Free Joint Context
+### Experiment 8 (Complete — 6,000 Steps) — Cross-Speaker Acoustic Ranking (`SpeechRankLoss`) & Leak-Free Joint Context
 
-Exp 8 tests **`SpeechRankLoss`** (`speech_rank.py` — zero extra parameters, zero clusters, mines cross-speaker frame triples `(anchor, same-speaker positive, different-speaker negative)` via per-clip CMVN log-Mel geometry and trains a cosine margin ranking loss directly on `mu`), both standalone and inside a leak-free joint architecture:
+Exp 8 tested **`SpeechRankLoss`** (`speech_rank.py` — zero extra parameters, zero clusters, mines cross-speaker frame triples `(x ∈ S1, near ∈ S2, far ∈ S2)` via 39-D CMVN-MFCC geometry and trains a cosine margin ranking loss directly on `mu`), both standalone and inside a leak-free joint masked-context architecture on **plain unmodified Pocket TTS** (W&B group `exp8_speech_rank`):
 
-```
-                   Raw audio
-                       │
-                       ▼
-                 SEANetEncoder (h_conv)
-                  /            \
-                 /              \
-       (clean h_conv)      (random span mask BEFORE causal Transformer — 0.0 leak)
-              │                  │
-              ▼                  ▼
-      Causal Transformer   Causal Transformer
-              │                  │
-              ▼                  ▼
-        Clean 32-D μ       Masked 32-D μ
-         /        \              │
-        ▼          ▼             ▼
-   VAE decoder  SpeechRank  2-layer Bidir Head
-        │       (acoustic)       │
-        ▼          │             ▼
-   Audio loss      │      Context prediction
-        │          │             │
-        └──────────┴─────────────┘
-                   │
-                   ▼
-              Joint loss
-```
+| Run | Within @ 6k | Across @ 6k | Gap @ 6k | STOI / SpkSim @ 6k | Mel @ 6k | Calibrated `λ_rank` | W&B Run |
+| --- | ---: | ---: | ---: | :---: | ---: | ---: | --- |
+| *Matched 300M WavLM-Large (6k ref)* | *15.81%* | *19.10%* | *3.29%* | *0.706 / 0.783* | *0.379* | — | [kwcydwiu](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/kwcydwiu) |
+| **`exp8_self_hubert_plus_rank`** *(2-stage self-trained + Rank)* | **14.38%** | **21.94%** | 7.56% | 0.712 / 0.844 | 0.357 | `0.75` | [2wn5gq0h](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/2wn5gq0h) |
+| **`exp8_rank_only`** *(0 params, 0 clusters, 0 teacher!)* | **16.45%** | **23.93%** | 7.47% | **0.733 / 0.856** | **0.340** | `28.94` | [gimmv6ti](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/gimmv6ti) |
+| `exp8_joint_rank_ctx_nce` *(0 clusters, 0 teacher)* | 16.57% | 24.01% | 7.45% | 0.725 / 0.806 | 0.346 | `43.02` | [hwe1qkck](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/hwe1qkck) |
+| `exp8_joint_rank_ctx_mfcc` *(0 teacher)* | 17.21% | 24.03% | **6.81%** | 0.717 / 0.819 | 0.353 | `37.69` | [3f5l287w](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/3f5l287w) |
 
-All 4 runs run on **plain unmodified Pocket TTS** (no speaker branch), reuse `init_codec_s42.pt`, follow the 500-step codec warmup → auto-calibrated `0.10×` grad-norm ratio ramp (steps 501–1000) → frozen `λ_rank` schedule, and log to W&B group `exp8_speech_rank`:
+**What we learned in Exp 8 + Deep Forensic Autopsy of CPC:**
+1. **New all-time best (`exp8_self_hubert_plus_rank`):** Broke below `22%` across-ABX (`21.94%`, `14.38%` within), beating 300M WavLM-6k on within-ABX, STOI, SpkSim (`0.844` vs `0.783`), and Mel — though architecturally it is still a 2-stage self-trained teacher pipeline.
+2. **True single-stage zero-parameter winner (`exp8_rank_only`):** Hit **`16.45%` within / `23.93%` across** and crushed WavLM-6k on STOI (`0.733`), SpkSim (`0.856`), and Mel (`0.340`) with **zero extra parameters, zero clusters, and zero teacher**.
+3. **Why `SpeechRankLoss` kept a `7.47%` speaker gap:** Because `near` and `far` come from the *same* speaker `S2`, speaker identity cancels out in `u[x] · (u[near] - u[far])` — so `mu` is never penalized for storing speaker voice.
+4. **Forensic autopsy of why Exp 1–2 CPC failed (measured on saved `dev-clean` checkpoints):**
+   - **Backwards wiring (`PosR² = 0.83` on `mu` vs `0.00` on `h_conv`):** Pocket TTS *already is* a CPC architecture (`SEANetEncoder` = local 20ms conv `g_enc`, `encoder_transformer + downsample` = causal context `g_ar`, `mu` = `c_t`). Exp 1 predicted `mu` from `GRU(mu)`, wasting **`29.2%`** of 32-D variance on a RoPE clock (`Exp1_CPC_0.3`); Exp 2 stopped before the Transformer so `mu` got zero CPC gradients (`1-NN Spk = 61%`).
+   - **Wrong timescale (`12.5 Hz = 80 ms` vs `50 Hz = 20 ms`):** Mean English phoneme duration in `dev-clean.item` is `79.4 ms`. Same-phoneme overlap probability is `74.8%` at `20 ms`, `49.8%` at `40 ms`, `27.7%` at `60 ms` — but only **`13.2%` at `80 ms`** and **`0.4%` at `160 ms`**!
 
-| Run | GPU | Objective | W&B Run |
-| --- | :---: | --- | --- |
-| `exp8_rank_only` | 0 | **Codec + `SpeechRankLoss` alone** (zero extra params, zero clusters, zero teacher). | [gimmv6ti](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/gimmv6ti) |
-| `exp8_joint_rank_ctx_nce` | 0 | **Joint (100% cluster-free):** Codec + `SpeechRankLoss` + leak-free masked `h_conv` → 2-layer bidir head predicting `sg(μ)` via InfoNCE (`λ_ctx=0.5`). | [hwe1qkck](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/hwe1qkck) |
-| `exp8_joint_rank_ctx_mfcc` | 1 | **Joint (acoustic clusters):** Codec + `SpeechRankLoss` + leak-free masked `h_conv` → 2-layer bidir head predicting `CMVN-MFCC K=100` (`λ_ctx=1.0`). | [3f5l287w](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/3f5l287w) |
-| `exp8_self_hubert_plus_rank` | 1 | **Exp 7 Winner + `SpeechRankLoss`:** Plain Pocket TTS + 15.8M Mini-HuBERT (`λ=25.0`, `14.40%` within-ABX) + `SpeechRankLoss` directly attacking its `8.25%` speaker gap to beat 300M WavLM-6k (`19.10%`). | [2wn5gq0h](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/2wn5gq0h) |
+---
+
+### Experiment 9 (Running Live — 6,000 Steps) — 100% Single-Stage, Zero-Teacher, Zero-Cluster True 50 Hz CPC & Hard Cross-Speaker `SpeechRank`
+
+Every run in Exp 9 is **100% single-stage, zero teacher, zero k-means clusters** (`init_codec_s42.pt`, W&B group `exp9_true_cpc`):
+- **`MuToHConv50CPCLoss` (`losses.py`):** Pocket TTS's own `mu_t` directly predicts strictly future 50 Hz pooled `h_conv` frames (`k = 2, 3, 4, 5` → `+20..100 ms`, verified `0.000e+00` overlap past `SEANetEncoder`'s 20 ms receptive field, `PosR² = 0.000` on targets, per-clip CMVN, strictly same-clip negatives with `±2` frame exclusion, 500-step linear ramp).
+- **`SpeechRankXSpkLoss` (`speech_rank.py`):** Zero-parameter 50/50 blend of original ABX triples (`x ∈ S1, near ∈ S2, far ∈ S2`) + speaker-stripping hard triples (`x ∈ S1, near ∈ S2, far ∈ S1`), where storing speaker voice in `mu` directly increases loss by `||spk_1||² - spk_1 · spk_2`.
+
+| Run | GPU | Model | Objective | W&B Run |
+| --- | :---: | --- | --- | --- |
+| `exp9_cpc50_plain` | 0 | Plain Pocket TTS | Audio + **`MuToHConv50CPCLoss`** (`λ=0.5`) | [m8vudo8j](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/m8vudo8j) |
+| `exp9_cpc50_spk` | 0 | + `--speaker-branch` | Audio + **`MuToHConv50CPCLoss`** (`λ=0.5`) | [4ijrj8pi](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/4ijrj8pi) |
+| `exp9_rank_hard_xspk_spk` | 1 | + `--speaker-branch` | Audio + **`SpeechRankXSpkLoss`** (0 extra params!) | [cv1bx8h8](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/cv1bx8h8) |
+| `exp9_cpc50_plus_rank_xspk` | 1 | + `--speaker-branch` | Audio + **`MuToHConv50CPCLoss`** (`λ=0.25`) + **`SpeechRankXSpkLoss`** | [92lqdk97](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/92lqdk97) |
 
 ---
 
