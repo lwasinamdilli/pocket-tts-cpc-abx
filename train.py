@@ -45,6 +45,9 @@ from losses import (
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
     RiviereChannelNormCPCLoss,
+    RiviereMelCPCLoss,
+    RiviereMelProtoCPCLoss,
+    SinkhornMFCC50CPCLoss,
     SinkhornProtoCPCLoss,
     VoiceShiftContrastiveLoss,
     VoiceShiftCosineLoss,
@@ -272,6 +275,18 @@ def measure_encoder_grad_norms(
             assert isinstance(aux_module, RiviereChannelNormCPCLoss)
             l_rv, _ = aux_module.forward_with_metrics(mu, x_sub)
             aux_loss = args.lambda_cpc50 * l_rv
+        elif mode == "proto_mfcc50":
+            assert isinstance(aux_module, SinkhornMFCC50CPCLoss)
+            l_pm, _ = aux_module.forward_with_metrics(mu, x_sub)
+            aux_loss = args.lambda_cpc50 * l_pm
+        elif mode == "riviere_mel":
+            assert isinstance(aux_module, RiviereMelCPCLoss)
+            l_rm, _ = aux_module.forward_with_metrics(mu, x_sub)
+            aux_loss = args.lambda_cpc50 * l_rm
+        elif mode == "riviere_mel_proto":
+            assert isinstance(aux_module, RiviereMelProtoCPCLoss)
+            l_rmp, _ = aux_module.forward_with_metrics(mu, x_sub)
+            aux_loss = args.lambda_cpc50 * l_rmp
         elif mode == "rank_ctx_nce":
             assert isinstance(aux_module, nn.ModuleDict)
             triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
@@ -374,6 +389,9 @@ def build_argparser() -> argparse.ArgumentParser:
             "proto_cpc",
             "cpc_mfcc50",
             "cpc_riviere",
+            "proto_mfcc50",
+            "riviere_mel",
+            "riviere_mel_proto",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -443,6 +461,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--rank-ema-start", type=int, default=1500, help="Step to enable online EMA-mu agreement mining in cpc50_rank_ema")
     p.add_argument("--lambda-ctx", type=float, default=0.5)
     p.add_argument("--lambda-cpc50", type=float, default=0.5, help="Weight on MuToHConv50CPCLoss (Exp 9)")
+    p.add_argument("--aux-lr-mult", type=float, default=1.0, help="LR multiplier for auxiliary module params")
     p.add_argument("--rank-hard-weight", type=float, default=0.5, help="Share of hard cross-spk-pos vs same-spk-neg triples")
 
     # Logging, eval & device
@@ -715,13 +734,35 @@ def main():
             latent_dim=cfg.latent_dim, hidden_dim=128, temperature=args.cpc_temp
         ).to(device)
         aux_params = list(aux_module.parameters())
+    elif args.mode == "proto_mfcc50":
+        set_seed(args.seed + 9910)
+        aux_module = SinkhornMFCC50CPCLoss(
+            latent_dim=cfg.latent_dim, sample_rate=cfg.sample_rate, num_prototypes=128, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+    elif args.mode == "riviere_mel":
+        set_seed(args.seed + 9911)
+        aux_module = RiviereMelCPCLoss(
+            latent_dim=cfg.latent_dim, hidden_dim=128, sample_rate=cfg.sample_rate, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+    elif args.mode == "riviere_mel_proto":
+        set_seed(args.seed + 9912)
+        aux_module = RiviereMelProtoCPCLoss(
+            latent_dim=cfg.latent_dim, hidden_dim=128, sample_rate=cfg.sample_rate, num_prototypes=128, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
     # Optimizers (Moshi Sec 3.3.1: AdamW betas=(0.5, 0.9), transformer wd=0.05)
     gen_groups = model.parameter_groups(lr=args.lr, transformer_wd=args.transformer_wd)
+    for pg in gen_groups:
+        pg["lr_mult"] = 1.0
     if aux_params:
-        gen_groups.append({"params": aux_params, "lr": args.lr, "weight_decay": 0.0})
+        gen_groups.append(
+            {"params": aux_params, "lr": args.lr * args.aux_lr_mult, "weight_decay": 0.0, "lr_mult": args.aux_lr_mult}
+        )
     opt_g = torch.optim.AdamW(gen_groups, lr=args.lr, betas=(0.5, 0.9))
     opt_d = torch.optim.AdamW(disc.parameters(), lr=args.lr, betas=(0.5, 0.9), weight_decay=0.0)
 
@@ -865,7 +906,7 @@ def main():
         # Update cosine LR
         lr_now = cosine_lr(step - 1, args.steps, args.warmup_steps, args.lr, args.min_lr)
         for pg in opt_g.param_groups:
-            pg["lr"] = lr_now
+            pg["lr"] = lr_now * pg.get("lr_mult", 1.0)
         for pg in opt_d.param_groups:
             pg["lr"] = lr_now
 
@@ -1083,6 +1124,24 @@ def main():
                 l_aux_weighted = cpc50_lambda_now * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {**rv_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "proto_mfcc50":
+                assert isinstance(aux_module, SinkhornMFCC50CPCLoss)
+                l_aux_raw, pm_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**pm_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "riviere_mel":
+                assert isinstance(aux_module, RiviereMelCPCLoss)
+                l_aux_raw, rm_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**rm_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "riviere_mel_proto":
+                assert isinstance(aux_module, RiviereMelProtoCPCLoss)
+                l_aux_raw, rmp_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**rmp_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
             elif args.mode == "rank_ctx_nce":
                 assert isinstance(aux_module, nn.ModuleDict)
                 triples = micro_triples[mb_i]
