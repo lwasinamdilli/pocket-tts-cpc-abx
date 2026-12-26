@@ -68,10 +68,12 @@ def main():
             "exp8-rank",
             "exp9-true-cpc",
             "exp10-pure-cpc",
+            "exp11-side-by-side",
         ],
         help=(
-            "3run..exp9-true-cpc: previous grids. "
-            "exp10-pure-cpc: 100% pure CPC (Direct-in-mu Centered CPC & Online Sinkhorn-Prototype CPC)."
+            "3run..exp10-pure-cpc: previous grids. "
+            "exp11-side-by-side: GPU0 decoder-free pure CPC (CMVN-MFCC & Riviere ChannelNorm), "
+            "GPU1 scaled CPC50+Hard-Rank (lambda_rank=20 + online EMA self-mining)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -117,7 +119,72 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp10-pure-cpc":
+    if args.grid == "exp11-side-by-side":
+        jobs = [
+            {
+                "name": "exp11_cpc_cmvn_mfcc50",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "cpc_mfcc50",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.30",
+                ],
+            },
+            {
+                "name": "exp11_cpc_riviere_ch_norm",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "cpc_riviere",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.25",
+                ],
+            },
+            {
+                "name": "exp11_cpc50_rank20_hard",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "cpc50_rank_xspk",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.25",
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-fixed-lambda",
+                    "20.0",
+                    "--rank-hard-weight",
+                    "0.75",
+                ],
+            },
+            {
+                "name": "exp11_cpc50_rank20_ema_self",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "cpc50_rank_ema",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.25",
+                    "--rank-warmup",
+                    "500",
+                    "--rank-ramp",
+                    "500",
+                    "--rank-fixed-lambda",
+                    "20.0",
+                    "--rank-hard-weight",
+                    "0.75",
+                    "--rank-ema-start",
+                    "1500",
+                ],
+            },
+        ]
+    elif args.grid == "exp10-pure-cpc":
         jobs = [
             {
                 "name": "exp10_direct_cpc_plain",

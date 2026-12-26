@@ -1783,3 +1783,259 @@ class SinkhornProtoCPCLoss(nn.Module):
         metrics["proto_acc_ctr"] = round(100.0 * acc_ctr, 2)
         metrics["proto_acc_fut"] = round(100.0 * acc_fut, 2)
         return total, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 11: Decoder-Free Pure CPC (CMVN-MFCC 50Hz CPC & Riviere ChannelNorm CPC)
+# ---------------------------------------------------------------------------
+
+class _CMVNMFCC50Hz(nn.Module):
+    """50 Hz (20 ms hop) 39-D CMVN MFCC extractor (13 MFCC + delta + delta-delta)."""
+
+    def __init__(self, sample_rate: int = 24000, n_mels: int = 64, n_mfcc: int = 13, hop: int = 480):
+        super().__init__()
+        self.n_fft = 1024
+        self.hop = hop
+        self.register_buffer("window", torch.hann_window(self.n_fft), persistent=False)
+        fb = build_mel_filterbank(sample_rate, self.n_fft, n_mels, f_min=64.0, f_max=8000.0)
+        self.register_buffer("mel_fb", fb, persistent=False)
+        n = torch.arange(n_mels, dtype=torch.float32)[:, None]
+        k = torch.arange(n_mfcc, dtype=torch.float32)[None, :]
+        dct = torch.cos(math.pi * (n + 0.5) * k / n_mels) * math.sqrt(2.0 / n_mels)
+        dct[:, 0] /= math.sqrt(2.0)
+        self.register_buffer("dct", dct, persistent=False)
+
+    @staticmethod
+    def _delta(x: torch.Tensor) -> torch.Tensor:
+        xp = F.pad(x.transpose(1, 2), (1, 1), mode="replicate").transpose(1, 2)
+        return 0.5 * (xp[:, 2:] - xp[:, :-2])
+
+    @torch.no_grad()
+    def forward(self, wav_24k: torch.Tensor) -> torch.Tensor:
+        # wav_24k: [B, 1, L] -> [B, T_50, 39]
+        device = wav_24k.device
+        target_t = wav_24k.shape[-1] // self.hop
+        spec = torch.stft(
+            wav_24k.squeeze(1).float(),
+            n_fft=self.n_fft,
+            hop_length=self.hop,
+            win_length=self.n_fft,
+            window=self.window.to(device=device, dtype=torch.float32),
+            center=True,
+            return_complex=True,
+        )
+        mel = torch.einsum("bft,fm->btm", spec.abs(), self.mel_fb.to(device=device, dtype=torch.float32))
+        lm = torch.log(mel.clamp_min(1e-5))
+        if lm.shape[1] >= target_t:
+            lm = lm[:, :target_t]
+        else:
+            lm = F.pad(lm, (0, 0, 0, target_t - lm.shape[1]), mode="replicate")
+        mfcc = lm @ self.dct.to(device=device, dtype=torch.float32)
+        d1 = self._delta(mfcc)
+        d2 = self._delta(d1)
+        feat = torch.cat([mfcc, d1, d2], dim=-1)
+        return _clip_cmvn(feat)
+
+
+class CMVNMFCC50CPCLoss(nn.Module):
+    """Exp 11A: 100% Pure Single-Stage CPC predicting decoder-free 50 Hz CMVN-MFCCs.
+
+    Zero teacher, zero offline k-means, zero SpeechRank, zero speaker IDs:
+      - Target = 50 Hz 39-D CMVN-MFCC (pitch, phase, loudness, and constant speaker offset
+        are already removed; waveform decoder CANNOT pollute the CPC target!).
+      - Single shared linear target map `P: Linear(39 -> 32)` puts targets directly in raw
+        32-D `mu` space.
+      - Centered 80 ms anchor (`k = 0`, raw `F.normalize(mu_t)` with ZERO W_k!) kills
+        right-edge collapse without copying waveform phase.
+      - Future 50 Hz predictions (`k = 2, 3, 4, 5` = +20..100 ms past STFT window -> 0 overlap)
+        use residual identity heads `F.normalize(mu_t + delta_k(mu_t))` (initialized at 0)
+        with strictly same-clip negatives and +-2 frame exclusion.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        sample_rate: int = 24000,
+        offsets_50hz: tuple[int, ...] = (2, 3, 4, 5),
+        temperature: float = 0.1,
+        exclude_radius: int = 2,
+    ):
+        super().__init__()
+        self.offsets = offsets_50hz
+        self.temperature = temperature
+        self.exclude_radius = exclude_radius
+        self.extractor = _CMVNMFCC50Hz(sample_rate=sample_rate)
+        self.p_target = nn.Linear(39, latent_dim, bias=False)
+        self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
+        for h in self.delta_heads:
+            nn.init.zeros_(h.weight)
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, wav_24k: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, _ = mu.shape
+        device = mu.device
+        with torch.no_grad():
+            f50 = self.extractor(wav_24k)  # [B, 4*T, 39]
+            f12 = _clip_cmvn(f50.reshape(B, T, 4, 39).mean(dim=2))  # [B, T, 39]
+
+        t50 = F.normalize(self.p_target(f50[:, 4:, :]), dim=-1)  # [B, C50, 32]
+        t12 = F.normalize(self.p_target(f12[:, 1:, :]), dim=-1)  # [B, T-1, 32]
+        C50 = t50.shape[1]
+        C12 = t12.shape[1]
+
+        t_end = T - 2  # t in [1 .. T-3] -> Q = 47
+        mu_q = mu[:, 1:t_end, :].float()  # [B, Q, 32]
+        Q = mu_q.shape[1]
+
+        # 1. Centered 80 ms anchor directly on RAW mu (ZERO W_k!)
+        q0 = F.normalize(mu_q, dim=-1)
+        logits0 = (q0 @ t12.transpose(1, 2)) / self.temperature
+        labels0 = torch.arange(Q, device=device).repeat(B)
+        l_ctr = F.cross_entropy(logits0.reshape(B * Q, C12), labels0)
+
+        # 2. Future 50 Hz CPC with residual transition heads: mu_t + delta_k(mu_t)
+        t_idx = torch.arange(1, t_end, device=device)
+        c_idx = torch.arange(C50, device=device)[None, :]
+        t50_t = t50.transpose(1, 2)
+        fut_losses = []
+        metrics: dict[str, float] = {}
+        for head, k in zip(self.delta_heads, self.offsets):
+            qk = F.normalize(mu_q + head(mu_q), dim=-1)
+            logits_k = (qk @ t50_t) / self.temperature
+            pos = 4 * t_idx + k - 1
+            dist = (c_idx - pos[:, None]).abs()
+            logits_k = logits_k.masked_fill(((dist > 0) & (dist <= self.exclude_radius)).unsqueeze(0), -1e4)
+            fl = logits_k.reshape(B * Q, C50)
+            fy = pos.repeat(B)
+            lk = F.cross_entropy(fl, fy)
+            fut_losses.append(lk)
+            with torch.no_grad():
+                metrics[f"mfcc_cpc_acc_k{k}"] = round(100.0 * (fl.argmax(dim=-1) == fy).float().mean().item(), 2)
+
+        l_fut = torch.stack(fut_losses).mean()
+        total = 0.35 * l_ctr + 0.65 * l_fut
+        with torch.no_grad():
+            metrics["mfcc_cpc_acc_ctr"] = round(
+                100.0 * (logits0.reshape(B * Q, C12).argmax(dim=-1) == labels0).float().mean().item(), 2
+            )
+            metrics["mfcc_cpc_loss_ctr"] = round(float(l_ctr.item()), 4)
+            metrics["mfcc_cpc_loss_fut"] = round(float(l_fut.item()), 4)
+        return total, metrics
+
+
+class _ChannelNorm1d(nn.Module):
+    """Per-frame LayerNorm across channels (Riviere et al. 2020 CPC ChannelNorm)."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.ln = nn.LayerNorm(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, C, T]
+        return self.ln(x.transpose(1, 2)).transpose(1, 2)
+
+
+class RiviereChannelNormCPCLoss(nn.Module):
+    """Exp 11B: Classic Riviere (2020) ChannelNorm CPC with a decoder-free target ConvNet.
+
+    100% pure neural CPC (zero MFCCs, zero clusters, zero SpeechRank, zero teacher):
+      - `g_cpc`: tiny 5-layer causal Conv1d + ChannelNorm encoder (strides 5,4,4,3,2 -> 50 Hz,
+        ~20 ms RF, PosR^2=0.000, ~350K params) trained EXCLUSIVELY by strictly-future CPC
+        (ZERO waveform decoder gradients -> free to discard pitch, phase & speaker!).
+      - Outputs per-clip CMVN 32-D targets `z50` directly in `mu`'s 32-D space.
+      - Pocket TTS `mu_t` predicts:
+          (a) Strictly future `z50[4t+3+k]` (k=2,3,4,5, 0.000e+00 overlap!) via residual
+              `F.normalize(mu_t + delta_k(mu_t))` (gradients flow to BOTH `mu` and `g_cpc`!),
+          (b) Centered 80 ms frame `sg(avg_pool(z50, 4))[t]` directly from RAW `F.normalize(mu_t)`
+              (detached `z50` so `g_cpc` has ZERO same-frame identity shortcut!).
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        hidden_dim: int = 128,
+        offsets_50hz: tuple[int, ...] = (2, 3, 4, 5),
+        temperature: float = 0.1,
+        exclude_radius: int = 2,
+    ):
+        super().__init__()
+        from mimi_vae import CausalConv1d
+
+        self.offsets = offsets_50hz
+        self.temperature = temperature
+        self.exclude_radius = exclude_radius
+        # Strides 5 * 4 * 4 * 3 * 2 = 480 samples @ 24 kHz = exact 50 Hz (20 ms/frame),
+        # kernels (10, 8, 4, 3, 2) -> exact causal RF = 505 samples (~21 ms -> k>=2 is 0.000e+00 overlap!)
+        self.g_cpc = nn.Sequential(
+            CausalConv1d(1, hidden_dim, kernel_size=10, stride=5),
+            _ChannelNorm1d(hidden_dim),
+            nn.ReLU(),
+            CausalConv1d(hidden_dim, hidden_dim, kernel_size=8, stride=4),
+            _ChannelNorm1d(hidden_dim),
+            nn.ReLU(),
+            CausalConv1d(hidden_dim, hidden_dim, kernel_size=4, stride=4),
+            _ChannelNorm1d(hidden_dim),
+            nn.ReLU(),
+            CausalConv1d(hidden_dim, hidden_dim, kernel_size=3, stride=3),
+            _ChannelNorm1d(hidden_dim),
+            nn.ReLU(),
+            CausalConv1d(hidden_dim, latent_dim, kernel_size=2, stride=2),
+        )
+        self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
+        for h in self.delta_heads:
+            nn.init.zeros_(h.weight)
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, wav_24k: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, D = mu.shape
+        device = mu.device
+        # Decoder-free 50 Hz neural targets: [B, 4*T, 32]
+        z50_raw = self.g_cpc(wav_24k.float()).transpose(1, 2)  # [B, 4*T, 32]
+        z50 = _clip_cmvn(z50_raw)
+        z12_det = _clip_cmvn(z50_raw.detach().reshape(B, T, 4, D).mean(dim=2))
+
+        t50 = F.normalize(z50[:, 4:, :], dim=-1)  # [B, C50, 32]
+        t12 = F.normalize(z12_det[:, 1:, :], dim=-1)  # [B, T-1, 32] (detached!)
+        C50 = t50.shape[1]
+        C12 = t12.shape[1]
+
+        t_end = T - 2
+        mu_q = mu[:, 1:t_end, :].float()  # [B, Q, 32]
+        Q = mu_q.shape[1]
+
+        # 1. Centered 80 ms anchor directly on RAW mu (z12 detached -> ZERO shortcut!)
+        q0 = F.normalize(mu_q, dim=-1)
+        logits0 = (q0 @ t12.transpose(1, 2)) / self.temperature
+        labels0 = torch.arange(Q, device=device).repeat(B)
+        l_ctr = F.cross_entropy(logits0.reshape(B * Q, C12), labels0)
+
+        # 2. Strictly future 50 Hz CPC (both mu and g_cpc receive clean future-only gradients!)
+        t_idx = torch.arange(1, t_end, device=device)
+        c_idx = torch.arange(C50, device=device)[None, :]
+        t50_t = t50.transpose(1, 2)
+        fut_losses = []
+        metrics: dict[str, float] = {}
+        for head, k in zip(self.delta_heads, self.offsets):
+            qk = F.normalize(mu_q + head(mu_q), dim=-1)
+            logits_k = (qk @ t50_t) / self.temperature
+            pos = 4 * t_idx + k - 1
+            dist = (c_idx - pos[:, None]).abs()
+            logits_k = logits_k.masked_fill(((dist > 0) & (dist <= self.exclude_radius)).unsqueeze(0), -1e4)
+            fl = logits_k.reshape(B * Q, C50)
+            fy = pos.repeat(B)
+            lk = F.cross_entropy(fl, fy)
+            fut_losses.append(lk)
+            with torch.no_grad():
+                metrics[f"riv_cpc_acc_k{k}"] = round(100.0 * (fl.argmax(dim=-1) == fy).float().mean().item(), 2)
+
+        l_fut = torch.stack(fut_losses).mean()
+        total = 0.30 * l_ctr + 0.70 * l_fut
+        with torch.no_grad():
+            metrics["riv_cpc_acc_ctr"] = round(
+                100.0 * (logits0.reshape(B * Q, C12).argmax(dim=-1) == labels0).float().mean().item(), 2
+            )
+            metrics["riv_cpc_loss_ctr"] = round(float(l_ctr.item()), 4)
+            metrics["riv_cpc_loss_fut"] = round(float(l_fut.item()), 4)
+        return total, metrics

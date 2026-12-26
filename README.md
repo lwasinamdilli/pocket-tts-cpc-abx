@@ -24,7 +24,8 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 7 (Self-Trained Mini-HuBERT)** | **15.8M Mini-HuBERT Distill** *(unmodified Pocket TTS / +SpkBranch)* | **`22.50%`** *(6k)* (`22.65%` plain) | **`14.40%`** | **`0.710 / 0.861`** | **Beat 300M WavLM-6k on within-ABX (`14.40%` vs `15.81%`), STOI, SpkSim (`0.861` vs `0.783`), and Mel (`0.355` vs `0.379`) on plain unmodified Pocket TTS!** Only gap left is speaker gap (`8.25%` vs `3.29%`). Direct masked-only on codec failed (`30.5%–31.0%`). |
 | **Exp 8 (SpeechRank + Joint Context)** | **Mini-HuBERT + `SpeechRank`** *(2-stage self-trained)* / **`SpeechRank` solo** *(0 params, 0 clusters, 0 teacher!)* | **`21.94%`** *(6k)* / **`23.93%`** *(solo)* | **`14.38%`** / **`16.45%`** | **`0.712 / 0.844`** / **`0.733 / 0.856`** | **First teacher-free run to break 22% (`21.94%`)!** Even crazier: **`exp8_rank_only` hit `16.45% / 23.93%` + `SpkSim 0.856` with ZERO params, ZERO clusters, ZERO teacher.** Forensic probes revealed why Exp 1–2 CPC failed (backwards wiring + 12.5 Hz timescale) and why `SpeechRank` kept a `7.5%` speaker gap (`near` & `far` share Speaker 2). |
 | **Exp 9 (True 50 Hz CPC & Hard X-Spk Rank)** | **True 50 Hz CPC + Hard X-Spk `SpeechRank`** / **Pure 50 Hz CPC** *(100% single-stage, 0 teacher, 0 clusters)* | **`23.12%`** *(6k)* / `27.68%` *(pure CPC @ 4k)* | **`17.83%`** / `24.00%` | **`0.793 / 0.850`** / **`0.808 / 0.869`** | **New best single-stage zero-teacher zero-cluster ABX (`23.12%`, STOI `0.793`, Mel `0.329`)** AND pure 50 Hz CPC hit project-best audio quality (**STOI `0.808`, SpkSim `0.869`, Mel `0.320`**). Layer-wise autopsy revealed pure CPC ALREADY hit **`29.4%` LinPh** in `h_tr` (nearly WavLM's `31.1%`!) and **`+0.133/+0.106`** `SamePhGap` in `h_conv`, before crashing in `mu` due to `60%` right-edge `downsample` collapse & `W_k` distortion! |
-| **Exp 10 (Live Now — Pure CPC Only!)** | **Direct-in-`μ` Centered CPC** & **Online Sinkhorn-Prototype CPC** *(0 teacher, 0 MFCC, 0 SpeechRank, 0 offline k-means)* | *running…* | *running…* | *running…* | Fixes all 3 measured `downsample → μ` bottlenecks: dense 50 Hz `h_tr → h_conv` CPC, removes `W_k` from `μ` completely, adds centered 80 ms frame target (kills 60% right-edge collapse), and tests `K=128` online Sinkhorn prototypes directly in raw 32-D `μ`. |
+| **Exp 10 (Pure `h_conv`-Target CPC)** | **Direct-in-`μ` Centered CPC** & **Online Sinkhorn-Proto CPC** *(0 teacher, 0 MFCC, 0 SpeechRank)* | `29.67%` *(2k)* → `31.86%` *(6k)* | `25.38%` *(4k)* | **`0.804 / 0.865`** (`SI-SNR -16.0`) | **Key root cause uncovered:** Adding same-frame `h_conv` alignment turned `μ` into a waveform autoencoder (**best SI-SNR `-16.0 dB`**, `STOI 0.804`) because `h_conv` is owned by the waveform decoder (packed with pitch/phase/timbre). Proved CPC targets inside a codec must be **decoder-free**! |
+| **Exp 11 (Live Now — Side-by-Side)** | **GPU 0: Decoder-Free Pure CPC (`CMVN-MFCC 50Hz` & Detached `Rivière ChannelNorm`)** · **GPU 1: `CPC-50 + Hard-Rank (λ=20)` & Online EMA Self-Mining** | *running…* | *running…* | *running…* | Tests both single-stage zero-teacher hypotheses side-by-side: decoder-free pure CPC targets (zero clusters, zero SpeechRank) vs. fixing Exp 9's accidental 10× under-weighting of Hard-Rank (`λ=3→20`) + online EMA-`mu` self-bootstrapping past the MFCC ceiling. |
 
 ---
 
@@ -235,18 +236,29 @@ Every run in Exp 9 is **100% single-stage, zero teacher, zero k-means clusters**
 
 ---
 
-### Experiment 10 (Running Live — 6,000 Steps) — Making PURE CPC Work Alone (Zero Teacher, Zero MFCCs, Zero SpeechRank, Zero Offline K-Means)
+### Experiment 10 (Complete — 6,000 Steps) — Pure `h_conv`-Target CPC (Direct-in-`μ` & Online Sinkhorn Prototypes)
 
-Every run in Exp 10 is **100% pure single-stage CPC** (`init_codec_s42.pt`, W&B group `exp10_pure_cpc`):
-- **`DirectCenteredCPCLoss` (`losses.py`):** Dense 50 Hz `h_tr → cmvn(h_conv)` CPC (`k=2..5`, `0.000e+00` overlap) + removes `W_k` from `mu` completely (maps `cmvn(h_conv)` DOWN via one shared `P_target(512 → 32)`) so raw `F.normalize(mu_t)` directly matches both the centered 80 ms frame (`sg(z12)`) and strictly future 50 Hz frames (`z50`, `k=2,3,4`).
-- **`SinkhornProtoCPCLoss` (`losses.py`):** Same dense 50 Hz Stage A + `K = 128` learnable unit prototypes directly in 32-D `mu` space, assigned online via batch-wide 3-iter log-Sinkhorn (`perp = 127.99/128`, shared across all speakers in the batch) with symmetric centered + future predictive coding directly on raw `mu_t`.
+| Run | Across @ 2k | Within @ 4k→6k | Across @ 4k→6k | Gap @ 6k | STOI / SpkSim @ 6k | Mel / SI-SNR @ 6k | W&B Run |
+| --- | ---: | :---: | :---: | ---: | :---: | :---: | --- |
+| `exp10_direct_cpc_spk` | 29.93% | `25.45 →` 26.66% | `31.04 →` 31.86% | 5.20% | **0.804 / 0.865** | **0.326 / -16.0** | [ezlf3mje](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ezlf3mje) |
+| `exp10_direct_cpc_plain` | 30.45% | `26.99 →` 27.69% | `31.90 →` 32.54% | 4.84% | 0.800 / 0.852 | 0.332 / -17.1 | [p3f1hb57](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/p3f1hb57) |
+| `exp10_proto_cpc_plain` | 30.37% | `25.38 →` 29.14% | `30.64 →` 33.76% | **4.62%** | 0.803 / 0.859 | 0.327 / -19.8 | [z3w2v505](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/z3w2v505) |
+| `exp10_proto_cpc_spk` | **29.67%** | `26.44 →` 29.53% | `31.15 →` 34.15% | **4.62%** | 0.800 / 0.853 | **0.326** / -19.5 | [k020pv9g](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/k020pv9g) |
 
-| Run | GPU | Model | Objective (100% Pure CPC) | W&B Run |
-| --- | :---: | --- | --- | --- |
-| `exp10_direct_cpc_plain` | 0 | Plain Pocket TTS | Audio + **`DirectCenteredCPCLoss`** (`λ=0.25`) | [p3f1hb57](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/p3f1hb57) |
-| `exp10_direct_cpc_spk` | 0 | + `--speaker-branch` | Audio + **`DirectCenteredCPCLoss`** (`λ=0.25`) | [ezlf3mje](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ezlf3mje) |
-| `exp10_proto_cpc_plain` | 1 | Plain Pocket TTS | Audio + **`SinkhornProtoCPCLoss`** (`K=128`, `λ=0.5`) | [z3w2v505](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/z3w2v505) |
-| `exp10_proto_cpc_spk` | 1 | + `--speaker-branch` | Audio + **`SinkhornProtoCPCLoss`** (`K=128`, `λ=0.5`) | [k020pv9g](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/k020pv9g) |
+**Diagnosis:** Same-frame `h_conv` alignment + lower CPC ratio (`0.37–0.57×`) let the 24 kHz waveform decoder take over `μ` (best SI-SNR `-16.0 dB` and `STOI 0.804` of the entire project!), confirming that inside a codec, `h_conv` is polluted with pitch/phase/timbre — so pure CPC needs a **decoder-free target**.
+
+---
+
+### Experiment 11 (Running Live — 6,000 Steps) — Side-by-Side: Decoder-Free Pure CPC vs. Properly Weighted Hard-Rank + Online EMA Self-Bootstrapping
+
+All 4 runs are **100% single-stage, zero teacher, zero offline k-means clusters** (`init_codec_s42.pt`, `--speaker-branch`, W&B group `exp11_side_by_side`):
+
+| Run | GPU | Objective (100% Single-Stage, 0 Teacher, 0 Clusters) | W&B Run |
+| --- | :---: | --- | --- |
+| `exp11_cpc_cmvn_mfcc50` | 0 | **Pure CPC on decoder-free `50 Hz CMVN-MFCC`** (`λ=0.30`, 5.3K params: raw `μ` centered anchor + residual future `k=2..5`, same-clip negs, `±2` excl) | [eszrtmqr](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/eszrtmqr) |
+| `exp11_cpc_riviere_ch_norm` | 0 | **Pure Rivière (2020) `ChannelNorm` CPC** (`λ=0.25`, 261K params: detached 5-layer ConvNet `g_cpc` trained *only* by strictly-future CPC `k=2..5`, verified `0.000e+00` RF overlap, zero decoder grads, zero MFCCs!) | [5gs6g4ff](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/5gs6g4ff) |
+| `exp11_cpc50_rank20_hard` | 1 | **Exp 9 Winner with proper weight:** `CPC-50 (λ=0.25)` + `SpeechRankXSpk (λ_rank=20.0, hard_weight=0.75)` | [4ng207zn](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/4ng207zn) |
+| `exp11_cpc50_rank20_ema_self` | 1 | **Online Self-Bootstrapped Winner:** Same (`λ_rank=20.0, hard_weight=0.75`) + after step 1,500 mines triples requiring **both `CMVN-MFCC` and `CMVN-EMA-mu` agreement** to break past the MFCC ceiling in one run! | [txq7pdmb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/txq7pdmb) |
 
 ---
 

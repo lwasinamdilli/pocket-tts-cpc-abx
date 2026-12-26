@@ -32,6 +32,7 @@ from data import DEFAULT_DATA_DIR, DeterministicCropDataset
 from eval_abx import SpeakerSimilarityScorer, evaluate_model
 from losses import (
     BestRQLoss,
+    CMVNMFCC50CPCLoss,
     CMVNMFCCKMeansLoss,
     CPCLoss,
     DirectCenteredCPCLoss,
@@ -43,6 +44,7 @@ from losses import (
     MuToHConv50CPCLoss,
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
+    RiviereChannelNormCPCLoss,
     SinkhornProtoCPCLoss,
     VoiceShiftContrastiveLoss,
     VoiceShiftCosineLoss,
@@ -52,7 +54,7 @@ from losses import (
     hinge_gen_loss,
 )
 from mimi_vae import MimiVAEConfig, PocketMimiVAE, count_params
-from speech_rank import SpeechRankLoss, SpeechRankXSpkLoss
+from speech_rank import SpeechRankEMASelfLoss, SpeechRankLoss, SpeechRankXSpkLoss
 
 
 def _count_triples(triples) -> int:
@@ -134,7 +136,7 @@ def measure_encoder_grad_norms(
     # Cap micro-batch to 4 items (except speech_rank modes which need full micro-batch speakers)
     use_rank = mode in (
         "speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank",
-        "rank_xspk", "cpc50_rank_xspk",
+        "rank_xspk", "cpc50_rank_xspk", "cpc50_rank_ema",
     )
     x_sub = x if use_rank else x[: min(4, x.shape[0])]
     enc_params = model.encoder_parameters()
@@ -145,7 +147,8 @@ def measure_encoder_grad_norms(
     use_amp = args.bf16 and x_sub.is_cuda
     use_pre_tr = mode == "cpc" and args.cpc_target == "pre_tr"
     need_h_conv = mode in (
-        "rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk", "direct_cpc", "proto_cpc"
+        "rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk", "cpc50_rank_ema",
+        "direct_cpc", "proto_cpc",
     )
     need_h_tr = mode in ("direct_cpc", "proto_cpc")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
@@ -255,12 +258,20 @@ def measure_encoder_grad_norms(
             assert isinstance(aux_module, SinkhornProtoCPCLoss)
             l_pc, _ = aux_module.forward_with_metrics(mu, out["h_conv"], out["h_tr"])
             aux_loss = args.lambda_cpc50 * l_pc
-        elif mode == "cpc50_rank_xspk":
+        elif mode == "cpc50_rank_xspk" or mode == "cpc50_rank_ema":
             assert isinstance(aux_module, nn.ModuleDict)
             triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
             l_r = aux_module["rank"].rank(mu, triples)
             l_c50, _ = aux_module["cpc50"].forward_with_metrics(mu, out["h_conv"])
             aux_loss = rank_lambda_now * l_r + args.lambda_cpc50 * l_c50
+        elif mode == "cpc_mfcc50":
+            assert isinstance(aux_module, CMVNMFCC50CPCLoss)
+            l_m50, _ = aux_module.forward_with_metrics(mu, x_sub)
+            aux_loss = args.lambda_cpc50 * l_m50
+        elif mode == "cpc_riviere":
+            assert isinstance(aux_module, RiviereChannelNormCPCLoss)
+            l_rv, _ = aux_module.forward_with_metrics(mu, x_sub)
+            aux_loss = args.lambda_cpc50 * l_rv
         elif mode == "rank_ctx_nce":
             assert isinstance(aux_module, nn.ModuleDict)
             triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
@@ -358,8 +369,11 @@ def build_argparser() -> argparse.ArgumentParser:
             "cpc50",
             "rank_xspk",
             "cpc50_rank_xspk",
+            "cpc50_rank_ema",
             "direct_cpc",
             "proto_cpc",
+            "cpc_mfcc50",
+            "cpc_riviere",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -425,6 +439,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--rank-ramp", type=int, default=500)
     p.add_argument("--rank-target-ratio", type=float, default=0.10, help="Target rank/codec grad norm ratio after warmup")
     p.add_argument("--rank-min-lambda", type=float, default=0.5, help="Lower clamp for auto-calibrated lambda_rank")
+    p.add_argument("--rank-fixed-lambda", type=float, default=0.0, help="If >0, use this exact target lambda_rank after warmup (skips auto-calib)")
+    p.add_argument("--rank-ema-start", type=int, default=1500, help="Step to enable online EMA-mu agreement mining in cpc50_rank_ema")
     p.add_argument("--lambda-ctx", type=float, default=0.5)
     p.add_argument("--lambda-cpc50", type=float, default=0.5, help="Weight on MuToHConv50CPCLoss (Exp 9)")
     p.add_argument("--rank-hard-weight", type=float, default=0.5, help="Share of hard cross-spk-pos vs same-spk-neg triples")
@@ -673,6 +689,32 @@ def main():
         ).to(device)
         aux_module = nn.ModuleDict({"rank": rk, "cpc50": c50})
         aux_params = list(c50.parameters())
+    elif args.mode == "cpc50_rank_ema":
+        set_seed(args.seed + 9555)
+        rk = SpeechRankEMASelfLoss(
+            threshold=args.rank_threshold,
+            margin=args.rank_margin,
+            draws=args.rank_draws,
+            hard_draws=64,
+            hard_weight=args.rank_hard_weight,
+        ).to(device)
+        c50 = MuToHConv50CPCLoss(
+            latent_dim=cfg.latent_dim, conv_dim=cfg.dimension, temperature=args.cpc_temp
+        ).to(device)
+        aux_module = nn.ModuleDict({"rank": rk, "cpc50": c50})
+        aux_params = list(c50.parameters())
+    elif args.mode == "cpc_mfcc50":
+        set_seed(args.seed + 9808)
+        aux_module = CMVNMFCC50CPCLoss(
+            latent_dim=cfg.latent_dim, sample_rate=cfg.sample_rate, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+    elif args.mode == "cpc_riviere":
+        set_seed(args.seed + 9909)
+        aux_module = RiviereChannelNormCPCLoss(
+            latent_dim=cfg.latent_dim, hidden_dim=128, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -686,7 +728,7 @@ def main():
     # Deterministic crop dataset (exact same order & crops across A, B, C)
     use_rank_mode = args.mode in (
         "speech_rank", "rank_ctx_nce", "rank_ctx_mfcc", "hubert_rank",
-        "rank_xspk", "cpc50_rank_xspk",
+        "rank_xspk", "cpc50_rank_xspk", "cpc50_rank_ema",
     )
     split_dir = Path(args.data_dir) / "LibriSpeech" / args.train_split
     dataset = DeterministicCropDataset(
@@ -814,7 +856,8 @@ def main():
     rank_target_lambda: float | None = None
     rank_calib_ratios: list[float] = []
     need_h_conv = args.mode in (
-        "rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk", "direct_cpc", "proto_cpc"
+        "rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk", "cpc50_rank_ema",
+        "direct_cpc", "proto_cpc",
     )
     need_h_tr = args.mode in ("direct_cpc", "proto_cpc")
 
@@ -843,15 +886,29 @@ def main():
         micro_triples: list[torch.Tensor | None] = [None] * args.grad_accum
         if use_rank_mode:
             rk_mod = aux_module if isinstance(aux_module, SpeechRankLoss) else aux_module["rank"]
+            use_ema_mine = args.mode == "cpc50_rank_ema" and step > args.rank_ema_start
             for mb_i in range(args.grad_accum):
-                micro_triples[mb_i] = rk_mod.mine(
-                    micro_batches[mb_i], micro_speakers[mb_i], generator=rank_sampling_gen
-                )
+                if use_ema_mine and isinstance(rk_mod, SpeechRankEMASelfLoss):
+                    micro_triples[mb_i] = rk_mod.mine_with_ema(
+                        micro_batches[mb_i], micro_speakers[mb_i], ema_model=ema_model, generator=rank_sampling_gen
+                    )
+                else:
+                    micro_triples[mb_i] = rk_mod.mine(
+                        micro_batches[mb_i], micro_speakers[mb_i], generator=rank_sampling_gen
+                    )
 
         # SpeechRank warmup (steps 1..rank_warmup), calibration at step rank_warmup, ramp over rank_ramp
         rank_lambda_now = 0.0
         if use_rank_mode:
-            if args.rank_warmup - 4 <= step <= args.rank_warmup and _count_triples(micro_triples[0]) > 0:
+            if args.rank_fixed_lambda > 0.0:
+                if step == args.rank_warmup and rank_target_lambda is None:
+                    rank_target_lambda = float(args.rank_fixed_lambda)
+                    print(
+                        f"[{run_name}] SpeechRank fixed target lambda_rank={rank_target_lambda:.3f} "
+                        f"(ramping over steps {args.rank_warmup+1}..{args.rank_warmup+args.rank_ramp})",
+                        flush=True,
+                    )
+            elif args.rank_warmup - 4 <= step <= args.rank_warmup and _count_triples(micro_triples[0]) > 0:
                 # Calibrate codec / rank grad norm ratio over the last 5 warmup steps
                 c_diag = measure_encoder_grad_norms(
                     model, ema_model, disc, mel_fn, rk_mod, "speech_rank",
@@ -998,7 +1055,7 @@ def main():
                 l_aux_weighted = cpc50_lambda_now * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {**pc_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
-            elif args.mode == "cpc50_rank_xspk":
+            elif args.mode in ("cpc50_rank_xspk", "cpc50_rank_ema"):
                 assert isinstance(aux_module, nn.ModuleDict)
                 triples = micro_triples[mb_i]
                 assert triples is not None
@@ -1014,6 +1071,18 @@ def main():
                         "rank_triples": _count_triples(triples),
                         "rank_lambda": round(rank_lambda_now, 4),
                     }
+            elif args.mode == "cpc_mfcc50":
+                assert isinstance(aux_module, CMVNMFCC50CPCLoss)
+                l_aux_raw, m50_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**m50_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "cpc_riviere":
+                assert isinstance(aux_module, RiviereChannelNormCPCLoss)
+                l_aux_raw, rv_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**rv_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
             elif args.mode == "rank_ctx_nce":
                 assert isinstance(aux_module, nn.ModuleDict)
                 triples = micro_triples[mb_i]
