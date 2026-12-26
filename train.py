@@ -34,6 +34,7 @@ from losses import (
     BestRQLoss,
     CMVNMFCCKMeansLoss,
     CPCLoss,
+    DirectCenteredCPCLoss,
     Iter2KMeansLoss,
     MaskedContextMFCCLoss,
     MaskedContextNCELoss,
@@ -42,6 +43,7 @@ from losses import (
     MuToHConv50CPCLoss,
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
+    SinkhornProtoCPCLoss,
     VoiceShiftContrastiveLoss,
     VoiceShiftCosineLoss,
     WavLMDistillLoss,
@@ -142,9 +144,12 @@ def measure_encoder_grad_norms(
 
     use_amp = args.bf16 and x_sub.is_cuda
     use_pre_tr = mode == "cpc" and args.cpc_target == "pre_tr"
-    need_h_conv = mode in ("rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk")
+    need_h_conv = mode in (
+        "rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk", "direct_cpc", "proto_cpc"
+    )
+    need_h_tr = mode in ("direct_cpc", "proto_cpc")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-        out = model(x_sub, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv)
+        out = model(x_sub, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv, return_h_tr=need_h_tr)
     x_hat = out["x_hat"].float()
     mu = out["mu"].float()
     l_kl = out["kl_loss"].float()
@@ -242,6 +247,14 @@ def measure_encoder_grad_norms(
             assert isinstance(aux_module, MuToHConv50CPCLoss)
             l_c50, _ = aux_module.forward_with_metrics(mu, out["h_conv"])
             aux_loss = args.lambda_cpc50 * l_c50
+        elif mode == "direct_cpc":
+            assert isinstance(aux_module, DirectCenteredCPCLoss)
+            l_dc, _ = aux_module.forward_with_metrics(mu, out["h_conv"], out["h_tr"])
+            aux_loss = args.lambda_cpc50 * l_dc
+        elif mode == "proto_cpc":
+            assert isinstance(aux_module, SinkhornProtoCPCLoss)
+            l_pc, _ = aux_module.forward_with_metrics(mu, out["h_conv"], out["h_tr"])
+            aux_loss = args.lambda_cpc50 * l_pc
         elif mode == "cpc50_rank_xspk":
             assert isinstance(aux_module, nn.ModuleDict)
             triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
@@ -345,6 +358,8 @@ def build_argparser() -> argparse.ArgumentParser:
             "cpc50",
             "rank_xspk",
             "cpc50_rank_xspk",
+            "direct_cpc",
+            "proto_cpc",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -624,6 +639,18 @@ def main():
             latent_dim=cfg.latent_dim, conv_dim=cfg.dimension, temperature=args.cpc_temp
         ).to(device)
         aux_params = list(aux_module.parameters())
+    elif args.mode == "direct_cpc":
+        set_seed(args.seed + 9606)
+        aux_module = DirectCenteredCPCLoss(
+            latent_dim=cfg.latent_dim, conv_dim=cfg.dimension, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+    elif args.mode == "proto_cpc":
+        set_seed(args.seed + 9707)
+        aux_module = SinkhornProtoCPCLoss(
+            latent_dim=cfg.latent_dim, conv_dim=cfg.dimension, num_prototypes=128, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
     elif args.mode == "rank_xspk":
         aux_module = SpeechRankXSpkLoss(
             threshold=args.rank_threshold,
@@ -786,7 +813,10 @@ def main():
     rank_sampling_gen = torch.Generator(device=device).manual_seed(args.seed + 1000)
     rank_target_lambda: float | None = None
     rank_calib_ratios: list[float] = []
-    need_h_conv = args.mode in ("rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk")
+    need_h_conv = args.mode in (
+        "rank_ctx_nce", "rank_ctx_mfcc", "cpc50", "cpc50_rank_xspk", "direct_cpc", "proto_cpc"
+    )
+    need_h_tr = args.mode in ("direct_cpc", "proto_cpc")
 
     for step in range(1, args.steps + 1):
         # Update cosine LR
@@ -892,7 +922,9 @@ def main():
         use_pre_tr = args.mode == "cpc" and args.cpc_target == "pre_tr"
         for mb_i, wav in enumerate(micro_batches):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                out = model(wav, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv)
+                out = model(
+                    wav, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv, return_h_tr=need_h_tr
+                )
             x_hat = out["x_hat"].float()
             mu = out["mu"].float()
             logvar = out["logvar"].float()
@@ -954,6 +986,18 @@ def main():
                 l_aux_weighted = cpc50_lambda_now * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {**c50_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "direct_cpc":
+                assert isinstance(aux_module, DirectCenteredCPCLoss)
+                l_aux_raw, dc_m = aux_module.forward_with_metrics(mu, out["h_conv"], out["h_tr"])
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**dc_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "proto_cpc":
+                assert isinstance(aux_module, SinkhornProtoCPCLoss)
+                l_aux_raw, pc_m = aux_module.forward_with_metrics(mu, out["h_conv"], out["h_tr"])
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**pc_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
             elif args.mode == "cpc50_rank_xspk":
                 assert isinstance(aux_module, nn.ModuleDict)
                 triples = micro_triples[mb_i]

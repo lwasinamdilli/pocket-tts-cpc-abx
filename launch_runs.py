@@ -67,10 +67,11 @@ def main():
             "exp7-breakthrough",
             "exp8-rank",
             "exp9-true-cpc",
+            "exp10-pure-cpc",
         ],
         help=(
-            "3run..exp8-rank: previous grids. "
-            "exp9-true-cpc: 100% single-stage zero-teacher zero-cluster True 50Hz CPC + Hard Cross-Spk SpeechRank."
+            "3run..exp9-true-cpc: previous grids. "
+            "exp10-pure-cpc: 100% pure CPC (Direct-in-mu Centered CPC & Online Sinkhorn-Prototype CPC)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -116,7 +117,52 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp9-true-cpc":
+    if args.grid == "exp10-pure-cpc":
+        jobs = [
+            {
+                "name": "exp10_direct_cpc_plain",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "direct_cpc",
+                    "--lambda-cpc50",
+                    "0.25",
+                ],
+            },
+            {
+                "name": "exp10_direct_cpc_spk",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "direct_cpc",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.25",
+                ],
+            },
+            {
+                "name": "exp10_proto_cpc_plain",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "proto_cpc",
+                    "--lambda-cpc50",
+                    "0.5",
+                ],
+            },
+            {
+                "name": "exp10_proto_cpc_spk",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "proto_cpc",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "0.5",
+                ],
+            },
+        ]
+    elif args.grid == "exp9-true-cpc":
         jobs = [
             {
                 "name": "exp9_cpc50_plain",

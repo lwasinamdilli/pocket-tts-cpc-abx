@@ -570,13 +570,17 @@ class PocketMimiVAE(nn.Module):
         return x, orig_len
 
     def encode_posterior(
-        self, x: torch.Tensor, return_pre_tr: bool = False, return_h_conv: bool = False
+        self,
+        x: torch.Tensor,
+        return_pre_tr: bool = False,
+        return_h_conv: bool = False,
+        return_h_tr: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Encode waveform [B, 1, L] -> (mu, logvar) each shaped [B, T, 32] at 12.5 Hz.
 
         If return_pre_tr=True, also returns causal 12.5 Hz pooled SEANetEncoder features [B, T, 512].
-        If return_h_conv=True, also returns raw 200 Hz SEANetEncoder features [B, 512, T*16]
-        for leak-free masking before encoder_transformer.
+        If return_h_conv=True, also returns raw 200 Hz SEANetEncoder features [B, 512, T*16].
+        If return_h_tr=True, also returns raw 200 Hz encoder_transformer features [B, 512, T*16].
         """
         assert x.dim() == 3, f"Expected [B, C, L], got {tuple(x.shape)}"
         x, _ = self.pad_to_frame_size(x)
@@ -598,6 +602,8 @@ class PocketMimiVAE(nn.Module):
             extras.append(h_12hz.transpose(1, 2).contiguous())
         if return_h_conv:
             extras.append(h_conv)
+        if return_h_tr:
+            extras.append(h)
         if extras:
             return (mu_t, lv_t, *extras)
         return mu_t, lv_t
@@ -651,18 +657,25 @@ class PocketMimiVAE(nn.Module):
         sample_posterior: bool | None = None,
         return_pre_tr: bool = False,
         return_h_conv: bool = False,
+        return_h_tr: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Full VAE forward pass."""
         orig_len = x.shape[-1]
         need_pre = return_pre_tr or self.use_speaker_branch
-        enc_out = self.encode_posterior(x, return_pre_tr=need_pre, return_h_conv=return_h_conv)
+        enc_out = self.encode_posterior(
+            x, return_pre_tr=need_pre, return_h_conv=return_h_conv, return_h_tr=return_h_tr
+        )
         mu, logvar = enc_out[0], enc_out[1]
         idx = 2
         h_pre_tr = None
         if need_pre:
             h_pre_tr = enc_out[idx]
             idx += 1
-        h_conv = enc_out[idx] if return_h_conv else None
+        h_conv = None
+        if return_h_conv:
+            h_conv = enc_out[idx]
+            idx += 1
+        h_tr = enc_out[idx] if return_h_tr else None
 
         spk_cond = None
         if self.use_speaker_branch and self.spk_proj is not None:
@@ -684,6 +697,8 @@ class PocketMimiVAE(nn.Module):
             out["h_pre_tr"] = h_pre_tr
         if return_h_conv and h_conv is not None:
             out["h_conv"] = h_conv
+        if return_h_tr and h_tr is not None:
+            out["h_tr"] = h_tr
         return out
 
     def encoder_parameters(self) -> list[nn.Parameter]:

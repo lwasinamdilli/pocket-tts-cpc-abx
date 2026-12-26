@@ -1516,3 +1516,270 @@ class MuToHConv50CPCLoss(nn.Module):
         eff_choices = C - 2 * self.exclude_radius
         metrics["cpc50_mi_nats"] = round(math.log(max(eff_choices, 2)) - float(total.item()), 4)
         return total, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 10: Pure-CPC Fixes — Direct-in-mu Centered CPC & Online Sinkhorn-Proto CPC
+# ---------------------------------------------------------------------------
+
+def _clip_cmvn(x: torch.Tensor) -> torch.Tensor:
+    """Per-clip zero-mean unit-variance normalization along time dim=1."""
+    return (x - x.mean(dim=1, keepdim=True)) / x.std(dim=1, keepdim=True).clamp_min(1e-5)
+
+
+@torch.no_grad()
+def _log_sinkhorn(scores: torch.Tensor, n_iters: int = 3) -> torch.Tensor:
+    """Numerically rock-solid log-domain Sinkhorn-Knopp returning doubly-balanced Q [N, K].
+
+    Rows sum to 1 (valid soft distribution per frame); columns have equal total mass N/K
+    (forces uniform prototype utilization across the entire multi-speaker batch -> 0 collapse).
+    """
+    N, K = scores.shape
+    log_q = scores.float()
+    log_q = log_q - log_q.amax(dim=-1, keepdim=True)
+    log_n = math.log(N)
+    log_k = math.log(K)
+    for _ in range(n_iters):
+        # Equal column mass -> each prototype gets N/K mass
+        log_q = log_q - torch.logsumexp(log_q, dim=0, keepdim=True) + (log_n - log_k)
+        # Rows sum to 1 -> valid probability distribution per frame
+        log_q = log_q - torch.logsumexp(log_q, dim=1, keepdim=True)
+    return torch.exp(log_q)
+
+
+class _Dense50HzTrToConvCPC(nn.Module):
+    """Stage A shared by Exp 10 pure-CPC runs: dense 50 Hz CPC on h_tr -> cmvn(h_conv).
+
+    Runs 190 queries/clip (4x denser than 12.5 Hz) directly on `encoder_transformer` (h_tr)
+    predicting strictly future 50 Hz `SEANetEncoder` frames (h_conv, PosR^2=0.000, k=2..5
+    = +20..100 ms past SEANet's 20 ms RF -> 0.000e+00 overlap, same-clip negatives, +-2 excl).
+    """
+
+    def __init__(
+        self,
+        dim: int = 512,
+        proj_dim: int = 128,
+        offsets_50hz: tuple[int, ...] = (2, 3, 4, 5),
+        temperature: float = 0.1,
+        exclude_radius: int = 2,
+    ):
+        super().__init__()
+        self.offsets = offsets_50hz
+        self.temperature = temperature
+        self.exclude_radius = exclude_radius
+        self.target_proj = nn.Linear(dim, proj_dim, bias=False)
+        self.heads = nn.ModuleList([nn.Linear(dim, proj_dim, bias=False) for _ in offsets_50hz])
+
+    def forward_with_metrics(
+        self, h_tr: torch.Tensor, z50_cmvn: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        # h_tr: [B, 512, 16*T], z50_cmvn: [B, 4*T, 512]
+        c50 = F.avg_pool1d(h_tr.float(), kernel_size=4, stride=4).transpose(1, 2)  # [B, 4*T, 512]
+        # Skip first 4 frames (80 ms) to avoid zero-padded edge conv frames
+        cands = F.normalize(self.target_proj(z50_cmvn[:, 4:, :]), dim=-1)  # [B, C, 128]
+        B, C, _ = cands.shape
+        device = cands.device
+        max_k = max(self.offsets)
+        Q = C - max_k  # valid 50 Hz queries: c50[:, 4 : 4 + Q]
+        c_q = c50[:, 4 : 4 + Q, :]  # [B, Q, 512]
+        q_idx = torch.arange(Q, device=device)  # [Q]
+        c_idx = torch.arange(C, device=device)[None, :]  # [1, C]
+        cands_t = cands.transpose(1, 2)  # [B, 128, C]
+
+        losses = []
+        metrics: dict[str, float] = {}
+        for head, k in zip(self.heads, self.offsets):
+            query = F.normalize(head(c_q), dim=-1)  # [B, Q, 128]
+            logits = (query @ cands_t) / self.temperature  # [B, Q, C]
+            pos = q_idx + k  # [Q]
+            if self.exclude_radius > 0:
+                dist = (c_idx - pos[:, None]).abs()
+                logits = logits.masked_fill(((dist > 0) & (dist <= self.exclude_radius)).unsqueeze(0), -1e4)
+            flat_logits = logits.reshape(B * Q, C)
+            flat_labels = pos.repeat(B)
+            loss_k = F.cross_entropy(flat_logits, flat_labels)
+            losses.append(loss_k)
+            with torch.no_grad():
+                acc_k = (flat_logits.argmax(dim=-1) == flat_labels).float().mean().item()
+                metrics[f"cpc50_acc_k{k}"] = round(100.0 * acc_k, 2)
+
+        total = torch.stack(losses).mean()
+        metrics["cpc50_stageA_loss"] = round(float(total.item()), 4)
+        return total, metrics
+
+
+class DirectCenteredCPCLoss(nn.Module):
+    """Exp 10A: Pure InfoNCE CPC fixing both Right-Edge Collapse & W_k Distortion.
+
+    100% pure CPC (zero prototypes, zero MFCCs, zero SpeechRank, zero teacher):
+      - Stage A: Dense 50 Hz CPC (`h_tr -> cmvn(h_conv)`, k=2..5, +20..100ms, 0 overlap).
+      - Stage B: Removes `W_k` from `mu` completely! Projects `cmvn(h_conv)` DOWN into raw
+        32-D `mu` space via ONE shared `P_target(512 -> 32)` so raw `F.normalize(mu_t)`
+        directly matches BOTH:
+          (a) Centered 80 ms frame target `P_target(sg(cmvn(h_conv_12hz[t])))` (kills 60% right-edge collapse!)
+          (b) Strictly future 50 Hz targets `P_target(cmvn(h_conv_50hz[4t+3+k]))` (k=2,3,4).
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        conv_dim: int = 512,
+        temperature: float = 0.1,
+        exclude_radius: int = 2,
+    ):
+        super().__init__()
+        self.temperature = temperature
+        self.exclude_radius = exclude_radius
+        self.stage_a = _Dense50HzTrToConvCPC(dim=conv_dim, proj_dim=128, temperature=temperature)
+        self.p_target = nn.Linear(conv_dim, latent_dim, bias=False)
+        self.fut_offsets = (2, 3, 4)
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, h_conv: torch.Tensor, h_tr: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, _ = mu.shape
+        device = mu.device
+        # Per-clip CMVN 50 Hz & 12.5 Hz local conv features (PosR^2 = 0.000!)
+        z50 = _clip_cmvn(F.avg_pool1d(h_conv.float(), kernel_size=4, stride=4).transpose(1, 2))
+        z12 = _clip_cmvn(F.avg_pool1d(h_conv.float(), kernel_size=16, stride=16).transpose(1, 2))
+
+        l_a, metrics = self.stage_a.forward_with_metrics(h_tr, z50)
+
+        # Stage B: RAW unprojected mu_t directly in 32-D cosine space (NO W_k on mu!)
+        t_end = T - 2  # t in [1 .. T-3] -> 47 queries, fits k=2,3,4 cleanly
+        q_mu = F.normalize(mu[:, 1:t_end, :].float(), dim=-1)  # [B, Q, 32]
+        Q = q_mu.shape[1]
+
+        # (a) Centered 80 ms frame InfoNCE (detach z12 so h_conv only learns from future CPC + codec!)
+        t12 = F.normalize(self.p_target(z12[:, 1:, :].detach()), dim=-1)  # [B, T-1, 32]
+        C12 = t12.shape[1]
+        logits_ctr = (q_mu @ t12.transpose(1, 2)) / self.temperature  # [B, Q, T-1]
+        labels_ctr = torch.arange(Q, device=device).repeat(B)  # t=1 -> idx 0 in z12[:, 1:]
+        l_ctr = F.cross_entropy(logits_ctr.reshape(B * Q, C12), labels_ctr)
+
+        # (b) Strictly future 50 Hz InfoNCE (k=2,3,4 -> +40, +60, +80 ms, 0.000e+00 overlap!)
+        t50 = F.normalize(self.p_target(z50[:, 4:, :]), dim=-1)  # [B, 4*T-4, 32]
+        C50 = t50.shape[1]
+        t_idx = torch.arange(1, t_end, device=device)  # [Q]
+        c_idx = torch.arange(C50, device=device)[None, :]  # [1, C50]
+        t50_t = t50.transpose(1, 2)
+        fut_losses = []
+        fut_accs = []
+        for k in self.fut_offsets:
+            logits_k = (q_mu @ t50_t) / self.temperature
+            pos = 4 * t_idx + k - 1
+            dist = (c_idx - pos[:, None]).abs()
+            logits_k = logits_k.masked_fill(((dist > 0) & (dist <= self.exclude_radius)).unsqueeze(0), -1e4)
+            fl = logits_k.reshape(B * Q, C50)
+            fy = pos.repeat(B)
+            fut_losses.append(F.cross_entropy(fl, fy))
+            with torch.no_grad():
+                fut_accs.append((fl.argmax(dim=-1) == fy).float().mean().item())
+        l_fut = torch.stack(fut_losses).mean()
+
+        total = 0.5 * l_a + 0.5 * (0.5 * l_ctr + 0.5 * l_fut)
+        with torch.no_grad():
+            acc_ctr = (logits_ctr.reshape(B * Q, C12).argmax(dim=-1) == labels_ctr).float().mean().item()
+        metrics["mu_ctr_acc"] = round(100.0 * acc_ctr, 2)
+        metrics["mu_fut_acc"] = round(100.0 * (sum(fut_accs) / len(fut_accs)), 2)
+        metrics["mu_ctr_loss"] = round(float(l_ctr.item()), 4)
+        metrics["mu_fut_loss"] = round(float(l_fut.item()), 4)
+        return total, metrics
+
+
+class SinkhornProtoCPCLoss(nn.Module):
+    """Exp 10B: Online Sinkhorn-Prototype CPC (SwAV + CPC directly in raw 32-D mu space).
+
+    100% single-stage, zero teacher, zero offline k-means, zero MFCCs, zero SpeechRank, zero speaker IDs:
+      - Stage A: Dense 50 Hz CPC (`h_tr -> cmvn(h_conv)`, k=2..5, +20..100ms, 0 overlap).
+      - Stage B: K=128 learnable unit prototypes `C` directly in 32-D `mu` space.
+        1. Assigns batch-wide 50 Hz `P_target(cmvn(h_conv))` frames to `C` via 3-iter log-Sinkhorn
+           (uniform prototype usage across all 8 speakers in the batch -> 0 collapse, shared cross-spk vocab).
+        2. Raw unprojected `F.normalize(mu_t)` predicts BOTH centered 80 ms `Q_12[t]` (avg of its four 20ms
+           sub-frames) AND strictly future `Q_50[4t+3+k]` (k=2,3,4) via cosine CE against `C`.
+        3. Symmetric future `P_target(z50[4t+3+k])` predicts speaker-centered `Q_mu[t]` (trains `P_target` &
+           `SEANetEncoder` cleanly with zero identity shortcut and zero RoPE clock!).
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 32,
+        conv_dim: int = 512,
+        num_prototypes: int = 128,
+        sinkhorn_eps: float = 0.05,
+        temperature: float = 0.1,
+    ):
+        super().__init__()
+        self.num_prototypes = num_prototypes
+        self.sinkhorn_eps = sinkhorn_eps
+        self.temperature = temperature
+        self.stage_a = _Dense50HzTrToConvCPC(dim=conv_dim, proj_dim=128, temperature=temperature)
+        self.p_target = nn.Linear(conv_dim, latent_dim, bias=False)
+        self.prototypes = nn.Parameter(F.normalize(torch.randn(num_prototypes, latent_dim), dim=-1))
+        self.fut_offsets = (2, 3, 4)
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, h_conv: torch.Tensor, h_tr: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, D = mu.shape
+        K = self.num_prototypes
+        device = mu.device
+
+        # Per-clip CMVN 50 Hz local conv features (PosR^2 = 0.000)
+        z50 = _clip_cmvn(F.avg_pool1d(h_conv.float(), kernel_size=4, stride=4).transpose(1, 2))
+        l_a, metrics = self.stage_a.forward_with_metrics(h_tr, z50)
+
+        C = F.normalize(self.prototypes.float(), dim=-1)  # [K, 32]
+        t50 = F.normalize(self.p_target(z50[:, 4:, :]), dim=-1)  # [B, C50, 32], C50 = 4*(T-1)
+        C50 = t50.shape[1]
+
+        # 1. Batch-wide Sinkhorn soft targets Q_50 from speaker-centered h_conv (no grad)
+        with torch.no_grad():
+            scores_50 = (t50.reshape(B * C50, D) @ C.T) / self.sinkhorn_eps
+            q_50 = _log_sinkhorn(scores_50, n_iters=3).reshape(B, C50, K)
+            # Centered 80 ms frame target: average over the 4 sub-frames of each frame t=1..T-1
+            q_12 = q_50.reshape(B, T - 1, 4, K).mean(dim=2)  # [B, T-1, K]
+
+        # 2. Raw unprojected mu_t predicts Q_12[t] (centered) & Q_50[4t+k-1] (strictly future)
+        t_end = T - 2  # t in [1..T-3] -> Q = T - 3 = 47
+        mu_q = mu[:, 1:t_end, :].float()  # [B, Q, 32]
+        Q = mu_q.shape[1]
+        mu_raw_n = F.normalize(mu_q, dim=-1)  # RAW mu (NO W_k, NO CMVN!)
+        logits_mu = (mu_raw_n @ C.T) / self.temperature  # [B, Q, K]
+        log_p_mu = F.log_softmax(logits_mu, dim=-1)
+
+        l_mu_ctr = -(q_12[:, :Q, :] * log_p_mu).sum(dim=-1).mean()
+        t_idx = torch.arange(1, t_end, device=device)  # [Q]
+        l_mu_fut_list = []
+        for k in self.fut_offsets:
+            pos = 4 * t_idx + k - 1
+            l_mu_fut_list.append(-(q_50[:, pos, :] * log_p_mu).sum(dim=-1).mean())
+        l_mu_fut = torch.stack(l_mu_fut_list).mean()
+
+        # 3. Symmetric backward: strictly future t50 predicts speaker-centered Q_mu (no identity leak!)
+        with torch.no_grad():
+            mu_cmvn_n = F.normalize(_clip_cmvn(mu_q), dim=-1)  # speaker-centered target!
+            scores_mu = (mu_cmvn_n.reshape(B * Q, D) @ C.T) / self.sinkhorn_eps
+            q_mu = _log_sinkhorn(scores_mu, n_iters=3).reshape(B, Q, K)
+
+        log_p_50 = F.log_softmax((t50 @ C.T) / self.temperature, dim=-1)  # [B, C50, K]
+        l_conv_fut_list = []
+        for k in self.fut_offsets:
+            pos = 4 * t_idx + k - 1
+            l_conv_fut_list.append(-(q_mu * log_p_50[:, pos, :]).sum(dim=-1).mean())
+        l_conv_fut = torch.stack(l_conv_fut_list).mean()
+
+        l_proto = 0.4 * l_mu_ctr + 0.3 * l_mu_fut + 0.3 * l_conv_fut
+        total = 0.4 * l_a + 0.6 * l_proto
+
+        with torch.no_grad():
+            # Perplexity of mu's hard prototype assignments (out of K=128) -> monitors collapse
+            p_mu_mean = F.softmax(logits_mu, dim=-1).mean(dim=(0, 1)).clamp_min(1e-8)
+            perp_mu = float(torch.exp(-(p_mu_mean * p_mu_mean.log()).sum()).item())
+            acc_ctr = (logits_mu.argmax(dim=-1) == q_12[:, :Q, :].argmax(dim=-1)).float().mean().item()
+            acc_fut = (logits_mu.argmax(dim=-1) == q_50[:, 4 * t_idx + 1, :].argmax(dim=-1)).float().mean().item()
+        metrics["proto_loss"] = round(float(l_proto.item()), 4)
+        metrics["proto_perp_mu"] = round(perp_mu, 2)
+        metrics["proto_acc_ctr"] = round(100.0 * acc_ctr, 2)
+        metrics["proto_acc_fut"] = round(100.0 * acc_fut, 2)
+        return total, metrics
