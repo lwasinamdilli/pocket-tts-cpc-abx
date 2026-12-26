@@ -25,7 +25,7 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 8 (SpeechRank + Joint Context)** | **Mini-HuBERT + `SpeechRank`** *(2-stage self-trained)* / **`SpeechRank` solo** *(0 params, 0 clusters, 0 teacher!)* | **`21.94%`** *(6k)* / **`23.93%`** *(solo)* | **`14.38%`** / **`16.45%`** | **`0.712 / 0.844`** / **`0.733 / 0.856`** | **First teacher-free run to break 22% (`21.94%`)!** Even crazier: **`exp8_rank_only` hit `16.45% / 23.93%` + `SpkSim 0.856` with ZERO params, ZERO clusters, ZERO teacher.** Forensic probes revealed why Exp 1–2 CPC failed (backwards wiring + 12.5 Hz timescale) and why `SpeechRank` kept a `7.5%` speaker gap (`near` & `far` share Speaker 2). |
 | **Exp 9 (True 50 Hz CPC & Hard X-Spk Rank)** | **True 50 Hz CPC + Hard X-Spk `SpeechRank`** / **Pure 50 Hz CPC** *(100% single-stage, 0 teacher, 0 clusters)* | **`23.12%`** *(6k)* / `27.68%` *(pure CPC @ 4k)* | **`17.83%`** / `24.00%` | **`0.793 / 0.850`** / **`0.808 / 0.869`** | **New best single-stage zero-teacher zero-cluster ABX (`23.12%`, STOI `0.793`, Mel `0.329`)** AND pure 50 Hz CPC hit project-best audio quality (**STOI `0.808`, SpkSim `0.869`, Mel `0.320`**). Layer-wise autopsy revealed pure CPC ALREADY hit **`29.4%` LinPh** in `h_tr` (nearly WavLM's `31.1%`!) and **`+0.133/+0.106`** `SamePhGap` in `h_conv`, before crashing in `mu` due to `60%` right-edge `downsample` collapse & `W_k` distortion! |
 | **Exp 10 (Pure `h_conv`-Target CPC)** | **Direct-in-`μ` Centered CPC** & **Online Sinkhorn-Proto CPC** *(0 teacher, 0 MFCC, 0 SpeechRank)* | `29.67%` *(2k)* → `31.86%` *(6k)* | `25.38%` *(4k)* | **`0.804 / 0.865`** (`SI-SNR -16.0`) | **Key root cause uncovered:** Adding same-frame `h_conv` alignment turned `μ` into a waveform autoencoder (**best SI-SNR `-16.0 dB`**, `STOI 0.804`) because `h_conv` is owned by the waveform decoder (packed with pitch/phase/timbre). Proved CPC targets inside a codec must be **decoder-free**! |
-| **Exp 11 (Live Now — Side-by-Side)** | **GPU 0: Decoder-Free Pure CPC (`CMVN-MFCC 50Hz` & Detached `Rivière ChannelNorm`)** · **GPU 1: `CPC-50 + Hard-Rank (λ=20)` & Online EMA Self-Mining** | *running…* | *running…* | *running…* | Tests both single-stage zero-teacher hypotheses side-by-side: decoder-free pure CPC targets (zero clusters, zero SpeechRank) vs. fixing Exp 9's accidental 10× under-weighting of Hard-Rank (`λ=3→20`) + online EMA-`mu` self-bootstrapping past the MFCC ceiling. |
+| **Exp 11 (Side-by-Side: Decoder-Free Pure CPC & Scaled Rank)** | **GPU 0: Pure CPC (`CMVN-MFCC 50Hz` / Detached `Rivière` raw audio)** · **GPU 1: `CPC-50 + Hard-Rank (λ=20)`** | **`25.04%`** *(pure CPC @ 4k, `25.51%` @ 6k)* · **`26.88%`** *(0-MFCC raw CPC)* · **`23.32%`** *(GPU 1)* | **`20.86%`** / `22.68%` / **`17.26%`** | **`0.782 / 0.856`** / `0.745 / 0.810` / `0.746 / 0.847` | **PURE CPC BREAKTHROUGH!** Removing decoder pollution dropped pure 5.3K-param `CMVN-MFCC` CPC to **`25.04%` @ 4k (`25.51%` @ 6k, STOI `0.782`, SpkSim `0.856`, `cos=+0.056`)** and 100% raw-waveform Rivière neural CPC (zero MFCCs!) to **`26.88%`** (`gap=3.69%`) — zero clusters, zero SpeechRank, zero speaker IDs, zero teacher! GPU 1 hit `17.26%` within / `23.32%` across, confirming `~23.1%` as the single-stage MFCC-guided ceiling. |
 
 ---
 
@@ -249,16 +249,22 @@ Every run in Exp 9 is **100% single-stage, zero teacher, zero k-means clusters**
 
 ---
 
-### Experiment 11 (Running Live — 6,000 Steps) — Side-by-Side: Decoder-Free Pure CPC vs. Properly Weighted Hard-Rank + Online EMA Self-Bootstrapping
+### Experiment 11 (Complete — 6,000 Steps) — Side-by-Side: Decoder-Free Pure CPC vs. Properly Weighted Hard-Rank + Online EMA Self-Bootstrapping
 
 All 4 runs are **100% single-stage, zero teacher, zero offline k-means clusters** (`init_codec_s42.pt`, `--speaker-branch`, W&B group `exp11_side_by_side`):
 
-| Run | GPU | Objective (100% Single-Stage, 0 Teacher, 0 Clusters) | W&B Run |
-| --- | :---: | --- | --- |
-| `exp11_cpc_cmvn_mfcc50` | 0 | **Pure CPC on decoder-free `50 Hz CMVN-MFCC`** (`λ=0.30`, 5.3K params: raw `μ` centered anchor + residual future `k=2..5`, same-clip negs, `±2` excl) | [eszrtmqr](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/eszrtmqr) |
-| `exp11_cpc_riviere_ch_norm` | 0 | **Pure Rivière (2020) `ChannelNorm` CPC** (`λ=0.25`, 261K params: detached 5-layer ConvNet `g_cpc` trained *only* by strictly-future CPC `k=2..5`, verified `0.000e+00` RF overlap, zero decoder grads, zero MFCCs!) | [5gs6g4ff](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/5gs6g4ff) |
-| `exp11_cpc50_rank20_hard` | 1 | **Exp 9 Winner with proper weight:** `CPC-50 (λ=0.25)` + `SpeechRankXSpk (λ_rank=20.0, hard_weight=0.75)` | [4ng207zn](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/4ng207zn) |
-| `exp11_cpc50_rank20_ema_self` | 1 | **Online Self-Bootstrapped Winner:** Same (`λ_rank=20.0, hard_weight=0.75`) + after step 1,500 mines triples requiring **both `CMVN-MFCC` and `CMVN-EMA-mu` agreement** to break past the MFCC ceiling in one run! | [txq7pdmb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/txq7pdmb) |
+| Run | GPU | Across @ 2k | Within @ 4k→6k | Across @ 4k→6k | Gap @ 6k | STOI / SpkSim @ 6k | Mel / SI-SNR @ 6k | W&B Run |
+| --- | :---: | ---: | :---: | :---: | ---: | :---: | :---: | --- |
+| **`exp11_cpc_cmvn_mfcc50`** *(**Pure CPC**, 5.3K params, 0 SpkIDs!)* | 0 | 26.99% | `20.86 →` **21.47%** | **`25.04` → 25.51%** | 4.05% | **0.782 / 0.856** | **0.330 / -29.0** | [eszrtmqr](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/eszrtmqr) |
+| **`exp11_cpc_riviere_ch_norm`** *(**Pure raw-audio CPC**, 0 MFCCs!)* | 0 | 30.32% | `22.68 →` 23.20% | **`26.88` → 26.89%** | **3.69%** | 0.745 / 0.810 | 0.358 / -26.9 | [5gs6g4ff](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/5gs6g4ff) |
+| **`exp11_cpc50_rank20_hard`** *(CPC-50 + Hard Rank `λ=20`)* | 1 | **24.36%** | `17.59 →` **17.26%** | `23.37 →` **23.32%** | 6.06% | 0.746 / 0.847 | 0.344 / -34.9 | [4ng207zn](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/4ng207zn) |
+| `exp11_cpc50_rank20_ema_self` *(EMA self-mining, easy-triple bug)* | 1 | 27.19% | `20.30 →` 19.85% | `24.87 →` 24.44% | 4.59% | 0.769 / 0.831 | 0.339 / -30.1 | [txq7pdmb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/txq7pdmb) |
+
+**Key Takeaways from Exp 11:**
+1. **Pure CPC works cleanly once freed from waveform-decoder pollution:**
+   - `exp11_cpc_cmvn_mfcc50` (**only 5.3K params, zero clusters, zero SpeechRank, zero speaker IDs, zero teacher!**) hit **`25.04%` across-ABX @ 4k (`25.51%` @ 6k)** — **−5.3 pts ahead of Run A, −11.9 pts ahead of Exp 1 Naive CPC** — while crushing matched 300M WavLM-6k on STOI (**`0.782`** vs `0.706`), SpkSim (**`0.856`** vs `0.783`), and Mel (**`0.330`** vs `0.379`) with positive gradient alignment (`grad_cos = +0.056`, gentle `gn_enc_ratio = 0.61`)!
+   - `exp11_cpc_riviere_ch_norm` (**100% raw-waveform neural CPC — zero MFCCs!**) hit **`26.88%` across-ABX (`gap = 3.69%`, `STOI 0.745`, `SpkSim 0.810`)** even though its detached `g_cpc` was gently weighted (`gn_enc_ratio = 0.32`, `k2_acc = 8.2%`), proving our decoder-pollution diagnosis 100%!
+2. **Confirmed single-stage MFCC ceiling (`~23.1%–23.3%`):** `exp11_cpc50_rank20_hard` sharpened within-ABX to `17.26%` and hit `23.32%` across-ABX (matching Exp 9's `23.12%`). Meanwhile `exp11_cpc50_rank20_ema_self` showed why naive EMA filtering stalls (`rank_loss → 0.0007`): filtering for `g_ema >= 0.22` selected triples that already exceeded the `0.15` margin!
 
 ---
 
