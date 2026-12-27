@@ -70,11 +70,13 @@ def main():
             "exp10-pure-cpc",
             "exp11-side-by-side",
             "exp12-pure-cpc",
+            "exp13-pure-cpc-20k",
         ],
         help=(
-            "3run..exp11-side-by-side: previous grids. "
-            "exp12-pure-cpc: scaled decoder-free pure CPC (MFCC InfoNCE lam=1.2, MFCC Sinkhorn Proto, "
-            "ChannelNorm Log-Mel InfoNCE & Sinkhorn Proto)."
+            "3run..exp12-pure-cpc: previous grids. "
+            "exp13-pure-cpc-20k: 20k-step scaling of pure decoder-free CPC winners "
+            "(MFCC-CPC lam=1.2 +SpkBranch, MFCC-CPC lam=1.2 plain Pocket TTS, "
+            "MFCC-CPC lam=2.0 +SpkBranch, and 0-MFCC Riviere Log-Mel CPC lam=1.2 +SpkBranch)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -120,7 +122,55 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp12-pure-cpc":
+    if args.grid == "exp13-pure-cpc-20k":
+        jobs = [
+            {
+                "name": "exp13_cpc_mfcc50_spk_20k",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "cpc_mfcc50",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "1.2",
+                ],
+            },
+            {
+                "name": "exp13_cpc_mfcc50_plain_20k",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "cpc_mfcc50",
+                    "--lambda-cpc50",
+                    "1.2",
+                ],
+            },
+            {
+                "name": "exp13_cpc_mfcc50_lam20_20k",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "cpc_mfcc50",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "2.0",
+                ],
+            },
+            {
+                "name": "exp13_riviere_mel_cpc_20k",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "1.2",
+                    "--aux-lr-mult",
+                    "3.0",
+                ],
+            },
+        ]
+    elif args.grid == "exp12-pure-cpc":
         jobs = [
             {
                 "name": "exp12_cpc_mfcc50_lam12",
