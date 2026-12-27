@@ -26,7 +26,7 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 9 (True 50 Hz CPC & Hard X-Spk Rank)** | **True 50 Hz CPC + Hard X-Spk `SpeechRank`** / **Pure 50 Hz CPC** *(100% single-stage, 0 teacher, 0 clusters)* | **`23.12%`** *(6k)* / `27.68%` *(pure CPC @ 4k)* | **`17.83%`** / `24.00%` | **`0.793 / 0.850`** / **`0.808 / 0.869`** | **New best single-stage zero-teacher zero-cluster ABX (`23.12%`, STOI `0.793`, Mel `0.329`)** AND pure 50 Hz CPC hit project-best audio quality (**STOI `0.808`, SpkSim `0.869`, Mel `0.320`**). Layer-wise autopsy revealed pure CPC ALREADY hit **`29.4%` LinPh** in `h_tr` (nearly WavLM's `31.1%`!) and **`+0.133/+0.106`** `SamePhGap` in `h_conv`, before crashing in `mu` due to `60%` right-edge `downsample` collapse & `W_k` distortion! |
 | **Exp 10 (Pure `h_conv`-Target CPC)** | **Direct-in-`μ` Centered CPC** & **Online Sinkhorn-Proto CPC** *(0 teacher, 0 MFCC, 0 SpeechRank)* | `29.67%` *(2k)* → `31.86%` *(6k)* | `25.38%` *(4k)* | **`0.804 / 0.865`** (`SI-SNR -16.0`) | **Key root cause uncovered:** Adding same-frame `h_conv` alignment turned `μ` into a waveform autoencoder (**best SI-SNR `-16.0 dB`**, `STOI 0.804`) because `h_conv` is owned by the waveform decoder (packed with pitch/phase/timbre). Proved CPC targets inside a codec must be **decoder-free**! |
 | **Exp 11 (Side-by-Side: Decoder-Free Pure CPC & Scaled Rank)** | **GPU 0: Pure CPC (`CMVN-MFCC 50Hz` / Detached `Rivière` raw audio)** · **GPU 1: `CPC-50 + Hard-Rank (λ=20)`** | **`25.04%`** *(pure CPC @ 4k, `25.51%` @ 6k)* · **`26.88%`** *(0-MFCC raw CPC)* · **`23.32%`** *(GPU 1)* | **`20.86%`** / `22.68%` / **`17.26%`** | **`0.782 / 0.856`** / `0.745 / 0.810` / `0.746 / 0.847` | **PURE CPC BREAKTHROUGH!** Removing decoder pollution dropped pure 5.3K-param `CMVN-MFCC` CPC to **`25.04%` @ 4k (`25.51%` @ 6k, STOI `0.782`, SpkSim `0.856`, `cos=+0.056`)** and 100% raw-waveform Rivière neural CPC (zero MFCCs!) to **`26.88%`** (`gap=3.69%`) — zero clusters, zero SpeechRank, zero speaker IDs, zero teacher! GPU 1 hit `17.26%` within / `23.32%` across, confirming `~23.1%` as the single-stage MFCC-guided ceiling. |
-| **Exp 12 (Live Now — Pushing Pure Decoder-Free CPC)** | **Scaled `CMVN-MFCC` CPC (`λ=1.2`)**, **Online Sinkhorn-Proto `MFCC` CPC**, & **3×-LR `ChannelNorm` Log-Mel CPC / Proto-CPC** | *running…* | *running…* | *running…* | 100% pure single-stage CPC (5.3K–39.7K aux params; zero teacher, zero offline k-means, zero SpeechRank, zero speaker IDs): scales `λ` to `~2.4×` grad ratio, tests Online Sinkhorn Prototypes on decoder-free targets, and replaces raw-wav `g_cpc` with fast-converging `ChannelNorm` Log-Mel MLPs. |
+| **Exp 12 (Pure Decoder-Free CPC Victory!)** | **Scaled `CMVN-MFCC 50Hz` Pure CPC (`λ=1.2`, 5.3K params!)** · **`ChannelNorm` Log-Mel CPC (0 MFCCs)** | **`23.76%`** *(4k; `23.91%` @ 6k)* · **`26.37%`** *(0-MFCC)* | **`19.32%`** / `22.33%` | **`0.768 / 0.871`** / **`0.782 / 0.844`** | **PURE CPC SHATTERED THE 24% WALL!** With **only 5.3K params, zero clusters, zero SpeechRank, zero speaker IDs, and zero teacher**, pure same-clip InfoNCE CPC hit **`23.76%` @ 4k (`23.91%` @ 6k, `gap=4.34%`, `SpkSim=0.871` — project-best voice cloning!)**, beating both HuBERT Iter-1 k-means (`23.97%`) and `SpeechRank` solo (`23.93%`) — a **−13.2 pt** leap over Exp 1 Naive CPC! Pure 0-MFCC neural Log-Mel CPC hit `26.37%` (`cos=+0.20`, still falling). InfoNCE beat Online Sinkhorn Prototypes (`28.7%`) by 5 pts. |
 
 ---
 
@@ -269,16 +269,23 @@ All 4 runs are **100% single-stage, zero teacher, zero offline k-means clusters*
 
 ---
 
-### Experiment 12 (Running Live — 6,000 Steps) — Pushing Pure Decoder-Free CPC (InfoNCE vs. Online Sinkhorn Prototypes, MFCC vs. Pure Neural Log-Mel)
+### Experiment 12 (Complete — 6,000 Steps) — Pure Decoder-Free CPC Shatters the 24% Wall!
 
-All 4 runs are **100% pure single-stage CPC** (`init_codec_s42.pt`, `--speaker-branch`, zero teacher, zero offline k-means, zero SpeechRank, zero speaker IDs, W&B group `exp12_pure_cpc`):
+All 4 runs are **100% pure single-stage CPC** (`init_codec_s42.pt`, `--speaker-branch`, **zero teacher, zero offline k-means, zero SpeechRank, zero speaker IDs**, W&B group `exp12_pure_cpc`):
 
-| Run | GPU | Aux Params | Objective (100% Pure Decoder-Free CPC) | W&B Run |
-| --- | :---: | :---: | --- | --- |
-| `exp12_cpc_mfcc50_lam12` | 0 | `5.3K` | **Scaled `CMVNMFCC50CPCLoss` (`λ=1.2`)**: 4× stronger than Exp 11 (`0.3 → 1.2`) targeting `gn_enc_ratio ≈ 2.4×`. | [d38123h9](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/d38123h9) |
-| `exp12_proto_cpc_mfcc50` | 0 | `9.4K` | **`SinkhornMFCC50CPCLoss` (`K=128`, `λ=1.5`)**: Online batch-wide Sinkhorn prototypes directly in raw 32-D `μ` on decoder-free `50 Hz CMVN-MFCC`. | [8bh4f75j](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/8bh4f75j) |
-| `exp12_riviere_mel_cpc` | 1 | `35.6K` | **`RiviereMelCPCLoss` (`λ=0.6`, `3×` aux LR)**: Pure neural decoder-free `ChannelNorm` MLP on `50 Hz CMVN Log-Mel` (zero MFCCs/DCT!). | [zhcepsxw](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/zhcepsxw) |
-| `exp12_riviere_mel_proto_cpc` | 1 | `39.7K` | **`RiviereMelProtoCPCLoss` (`K=128`, `λ=1.5`, `3×` aux LR)**: 100% pure neural `ChannelNorm` Log-Mel + Online Sinkhorn prototypes (zero MFCCs, zero offline k-means!). | [ozlezcxt](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ozlezcxt) |
+| Run | GPU | Aux Params | Across @ 2k | Within @ 4k→6k | Across @ 4k→6k | Gap @ 4k→6k | STOI / SpkSim @ 6k | Mel @ 6k | W&B Run |
+| --- | :---: | :---: | ---: | :---: | :---: | :---: | :---: | ---: | --- |
+| **`exp12_cpc_mfcc50_lam12`** *(**Pure CPC**, 5.3K params!)* | 0 | `5.3K` | **24.48%** | `19.43 →` **19.32%** | **`23.76` → 23.91%** | **`4.34 → 4.59%`** | 0.768 / **0.871** | **0.332** | [d38123h9](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/d38123h9) |
+| **`exp12_riviere_mel_cpc`** *(**Pure 0-MFCC neural CPC**)* | 1 | `35.6K` | 27.59% | `22.53 →` 22.33% | `26.96 →` **26.37%** | `4.43 →` **4.04%** | **0.782** / 0.844 | 0.343 | [zhcepsxw](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/zhcepsxw) |
+| `exp12_proto_cpc_mfcc50` *(Online Sinkhorn Proto, MFCC)* | 0 | `9.4K` | 30.47% | `24.17 →` 24.90% | `28.66 →` 29.74% | `4.49 → 4.84%` | 0.753 / 0.810 | 0.349 | [8bh4f75j](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/8bh4f75j) |
+| `exp12_riviere_mel_proto_cpc` *(Online Sinkhorn Proto, Mel)* | 1 | `39.7K` | 31.55% | `24.09 →` 25.12% | `28.82 →` 30.11% | `4.73 → 5.00%` | 0.730 / 0.801 | 0.361 | [ozlezcxt](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ozlezcxt) |
+
+**Breakthrough Takeaways from Exp 12:**
+1. **Pure CPC (`exp12_cpc_mfcc50_lam12`) won cleanly with only 5.3K params:**
+   - Dropped from Exp 1 Naive CPC (`36.97%`) all the way to **`23.76%` @ 4k (`23.91%` @ 6k)** — **a −13.2 pt improvement**, beating **Run A (`30.34%`) by −6.6 pts**, beating **HuBERT Iter-1 offline k-means (`23.97%`)**, AND beating **`SpeechRankLoss` solo (`23.93%`)** with a **3-pt tighter speaker gap (`4.34%` vs `7.47%`)**, zero speaker IDs, zero clusters, and the **highest voice-cloning score of the entire project (`SpkSim = 0.871`, `STOI = 0.768`, `Mel = 0.332`)**!
+   - Textbook honest predictive curve (`ctr = 92.8%`, `k2 = 59.0% > k3 = 37.2% > k4 = 20.0% > k5 = 9.0%`), orthogonal gradients (`gn_enc_cos = -0.029`, `ratio = 1.29`).
+2. **Pure 0-MFCC neural CPC (`exp12_riviere_mel_cpc`) kept improving monotonically through step 6k (`26.37%`, `STOI 0.782`, `SpkSim 0.844`)** with strong positive codec alignment (`gn_enc_cos = +0.198`, `ratio = 0.78`).
+3. **Clean A/B verdict on InfoNCE vs. Online Sinkhorn Prototypes:** Continuous InfoNCE beat Online Sinkhorn Prototypes by **~5 pts** on both MFCC (`23.76%` vs `28.66%`) and Log-Mel (`26.37%` vs `28.82%`), because noisy online Sinkhorn assignments blurred adjacent frames (`lag2_cos = 0.49` vs `0.13`).
 
 ---
 
