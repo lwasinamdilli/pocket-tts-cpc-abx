@@ -71,12 +71,13 @@ def main():
             "exp11-side-by-side",
             "exp12-pure-cpc",
             "exp13-pure-cpc-20k",
+            "exp14-optionA-cpc",
         ],
         help=(
-            "3run..exp12-pure-cpc: previous grids. "
-            "exp13-pure-cpc-20k: 20k-step scaling of pure decoder-free CPC winners "
-            "(MFCC-CPC lam=1.2 +SpkBranch, MFCC-CPC lam=1.2 plain Pocket TTS, "
-            "MFCC-CPC lam=2.0 +SpkBranch, and 0-MFCC Riviere Log-Mel CPC lam=1.2 +SpkBranch)."
+            "3run..exp13-pure-cpc-20k: previous grids. "
+            "exp14-optionA-cpc: Option A upgraded pure neural CPC (VTLP formant-warped targets, "
+            "right-looking k=3 conv g_mel, extended horizon k=2..8, same vs mixed negatives, "
+            "dual VTLP views, plain unmodified Pocket TTS vs +SpkBranch)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -122,7 +123,75 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp13-pure-cpc-20k":
+    if args.grid == "exp14-optionA-cpc":
+        jobs = [
+            {
+                "name": "exp14_optA_vtlp_plain",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--lambda-cpc50",
+                    "1.2",
+                    "--aux-lr-mult",
+                    "3.0",
+                    "--cpc-neg-mode",
+                    "same",
+                    "--vtlp-views",
+                    "1",
+                ],
+            },
+            {
+                "name": "exp14_optA_vtlp_spk",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--speaker-branch",
+                    "--lambda-cpc50",
+                    "1.2",
+                    "--aux-lr-mult",
+                    "3.0",
+                    "--cpc-neg-mode",
+                    "same",
+                    "--vtlp-views",
+                    "1",
+                ],
+            },
+            {
+                "name": "exp14_optA_vtlp_mixed",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--lambda-cpc50",
+                    "1.2",
+                    "--aux-lr-mult",
+                    "3.0",
+                    "--cpc-neg-mode",
+                    "mixed",
+                    "--vtlp-views",
+                    "1",
+                ],
+            },
+            {
+                "name": "exp14_optA_vtlp_dual_lam20",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--lambda-cpc50",
+                    "2.0",
+                    "--aux-lr-mult",
+                    "3.0",
+                    "--cpc-neg-mode",
+                    "mixed",
+                    "--vtlp-views",
+                    "2",
+                ],
+            },
+        ]
+    elif args.grid == "exp13-pure-cpc-20k":
         jobs = [
             {
                 "name": "exp13_cpc_mfcc50_spk_20k",

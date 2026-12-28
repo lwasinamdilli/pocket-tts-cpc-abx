@@ -47,6 +47,7 @@ from losses import (
     RiviereChannelNormCPCLoss,
     RiviereMelCPCLoss,
     RiviereMelProtoCPCLoss,
+    RiviereMelV2CPCLoss,
     SinkhornMFCC50CPCLoss,
     SinkhornProtoCPCLoss,
     VoiceShiftContrastiveLoss,
@@ -287,6 +288,10 @@ def measure_encoder_grad_norms(
             assert isinstance(aux_module, RiviereMelProtoCPCLoss)
             l_rmp, _ = aux_module.forward_with_metrics(mu, x_sub)
             aux_loss = args.lambda_cpc50 * l_rmp
+        elif mode == "riviere_mel_v2":
+            assert isinstance(aux_module, RiviereMelV2CPCLoss)
+            l_rm2, _ = aux_module.forward_with_metrics(mu, x_sub)
+            aux_loss = args.lambda_cpc50 * l_rm2
         elif mode == "rank_ctx_nce":
             assert isinstance(aux_module, nn.ModuleDict)
             triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
@@ -392,6 +397,7 @@ def build_argparser() -> argparse.ArgumentParser:
             "proto_mfcc50",
             "riviere_mel",
             "riviere_mel_proto",
+            "riviere_mel_v2",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -462,6 +468,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-ctx", type=float, default=0.5)
     p.add_argument("--lambda-cpc50", type=float, default=0.5, help="Weight on MuToHConv50CPCLoss (Exp 9)")
     p.add_argument("--aux-lr-mult", type=float, default=1.0, help="LR multiplier for auxiliary module params")
+    p.add_argument("--vtlp-views", type=int, default=1, choices=[1, 2], help="Number of VTLP target views in riviere_mel_v2")
     p.add_argument("--rank-hard-weight", type=float, default=0.5, help="Share of hard cross-spk-pos vs same-spk-neg triples")
 
     # Logging, eval & device
@@ -750,6 +757,17 @@ def main():
         set_seed(args.seed + 9912)
         aux_module = RiviereMelProtoCPCLoss(
             latent_dim=cfg.latent_dim, hidden_dim=128, sample_rate=cfg.sample_rate, num_prototypes=128, temperature=args.cpc_temp
+        ).to(device)
+        aux_params = list(aux_module.parameters())
+    elif args.mode == "riviere_mel_v2":
+        set_seed(args.seed + 9914)
+        aux_module = RiviereMelV2CPCLoss(
+            latent_dim=cfg.latent_dim,
+            hidden_dim=128,
+            sample_rate=cfg.sample_rate,
+            temperature=args.cpc_temp,
+            neg_mode=args.cpc_neg_mode,
+            n_vtlp_views=args.vtlp_views,
         ).to(device)
         aux_params = list(aux_module.parameters())
 
@@ -1142,6 +1160,12 @@ def main():
                 l_aux_weighted = cpc50_lambda_now * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {**rmp_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "riviere_mel_v2":
+                assert isinstance(aux_module, RiviereMelV2CPCLoss)
+                l_aux_raw, rm2_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**rm2_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
             elif args.mode == "rank_ctx_nce":
                 assert isinstance(aux_module, nn.ModuleDict)
                 triples = micro_triples[mb_i]
