@@ -2045,7 +2045,7 @@ class RiviereChannelNormCPCLoss(nn.Module):
                 metrics[f"riv_cpc_acc_k{k}"] = round(100.0 * (fl.argmax(dim=-1) == fy).float().mean().item(), 2)
 
         l_fut = torch.stack(fut_losses).mean()
-        total = 0.30 * l_ctr + 0.70 * l_fut
+        total = self.ctr_weight * l_ctr + self.fut_weight * l_fut
         with torch.no_grad():
             metrics["riv_cpc_acc_ctr"] = round(
                 100.0 * (logits0.reshape(B * Q, C12).argmax(dim=-1) == labels0).float().mean().item(), 2
@@ -2282,7 +2282,7 @@ class RiviereMelCPCLoss(nn.Module):
                 metrics[f"rmel_acc_k{k}"] = round(100.0 * (fl.argmax(dim=-1) == fy).float().mean().item(), 2)
 
         l_fut = torch.stack(fut_losses).mean()
-        total = 0.30 * l_ctr + 0.70 * l_fut
+        total = self.ctr_weight * l_ctr + self.fut_weight * l_fut
         with torch.no_grad():
             metrics["rmel_acc_ctr"] = round(
                 100.0 * (logits0.reshape(B * Q, C12).argmax(dim=-1) == labels0).float().mean().item(), 2
@@ -2546,6 +2546,8 @@ class RiviereMelV2CPCLoss(nn.Module):
         alpha_max: float = 1.25,
         freq_mask_max: int = 8,
         use_noise_gamma: bool = True,
+        ctr_weight: float = 0.30,
+        fut_weight: float = 0.70,
     ):
         super().__init__()
         assert neg_mode in ("same", "mixed"), f"Unsupported neg_mode: {neg_mode}"
@@ -2558,6 +2560,8 @@ class RiviereMelV2CPCLoss(nn.Module):
         self.alpha_min = alpha_min
         self.alpha_max = alpha_max
         self.use_noise_gamma = use_noise_gamma
+        self.ctr_weight = ctr_weight
+        self.fut_weight = fut_weight
         self.mel = _VTLPLogMel50Hz(sample_rate=sample_rate, n_mels=80, freq_mask_max=freq_mask_max)
         # Right-looking 3-frame conv (output s sees ONLY [s, s+1, s+2] -> 0.000 backward leak!)
         self.conv_in = nn.Conv1d(80, hidden_dim, kernel_size=3)
@@ -2656,7 +2660,7 @@ class RiviereMelV2CPCLoss(nn.Module):
                         metrics[f"rmv2_acc_k{k}"] = round(100.0 * (logits_k.argmax(dim=-1) == fy).float().mean().item(), 2)
 
         l_fut = torch.stack(fut_losses).mean()
-        total = 0.30 * l_ctr + 0.70 * l_fut
+        total = self.ctr_weight * l_ctr + self.fut_weight * l_fut
         with torch.no_grad():
             metrics["rmv2_acc_ctr"] = round(100.0 * acc_ctr, 2)
             metrics["rmv2_loss_ctr"] = round(float(l_ctr.item()), 4)
@@ -2698,3 +2702,105 @@ class RiviereMelV2CPCLoss(nn.Module):
         total = 0.5 * (l1 + l2)
         metrics = {k: round(0.5 * (m1[k] + m2[k]), 4 if "loss" in k else 2) for k in m1}
         return total, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 16: Audio-Only Dense Stride-4 Sub-Frame Distillation Losses (Audit §5.1)
+# ---------------------------------------------------------------------------
+
+class DensePhaseSlotLoss(nn.Module):
+    """Exp 16 Test #2: Predicts the 3 past-only 20 ms dense slots from native 12.5 Hz mu.
+
+    Uses the shared causal downsample conv evaluated at stride 4 (`mu_dense`, 50 Hz) in the
+    exact same forward pass, with gradients stopped on `mu_dense`. Each native 12.5 Hz token
+    `mu_t` (identical to dense slot `4t+3`) is expanded via a tiny training-only linear head
+    `Linear(32 -> 3*32)` to predict normalized slots `(4t+0, 4t+1, 4t+2)` via cosine loss.
+    Slot 3 (`4t+3`) is omitted so it cannot become a trivial identity copy.
+    Zero external weights, zero transcripts, zero deployment change!
+    """
+
+    def __init__(self, latent_dim: int = 32):
+        super().__init__()
+        self.latent_dim = latent_dim
+        self.slot_head = nn.Linear(latent_dim, 3 * latent_dim, bias=False)
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, mu_dense: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        # Drop t=0 (left-edge replicate padding)
+        B, T, D = mu.shape
+        u = F.normalize(mu[:, 1:, :].float(), dim=-1)  # [B, T-1, 32]
+        preds = self.slot_head(u).reshape(B, T - 1, 3, D)
+        preds = F.normalize(preds, dim=-1)
+
+        with torch.no_grad():
+            tgts = mu_dense.detach()[:, 4:, :].float().reshape(B, T - 1, 4, D)[:, :, :3, :]
+            tgts = F.normalize(tgts, dim=-1)
+
+        cos = (preds * tgts).sum(dim=-1)  # [B, T-1, 3]
+        loss = (1.0 - cos).mean()
+        with torch.no_grad():
+            c_slot = cos.mean(dim=(0, 1))
+            metrics = {
+                "dense_slot_loss": round(float(loss.item()), 4),
+                "dense_slot0_cos": round(float(c_slot[0].item()), 4),
+                "dense_slot1_cos": round(float(c_slot[1].item()), 4),
+                "dense_slot2_cos": round(float(c_slot[2].item()), 4),
+            }
+        return loss, metrics
+
+
+class DenseDistanceMatchLoss(nn.Module):
+    """Exp 16 Test #3: Matches native 12.5 Hz cosine distances to 50 Hz dense window distances.
+
+    Zero extra parameters, zero external weights, zero transcripts, zero deployment change:
+      - For pairs of 80 ms windows `(i, j)` across the micro-batch (within-clip & cross-speaker),
+        computes the mean cosine distance across their 4 aligned dense 20 ms readings
+        `D_tgt(i, j) = mean_{r=0..3} (1 - cos(mu_dense[4i+r], mu_dense[4j+r]))` with stop-grad.
+      - Trains native cosine distance `D_nat(i, j) = 1 - cos(mu_i, mu_j)` to match `D_tgt(i, j)`,
+        weighting 50% on the top-K most-similar windows per query (phonetic precision) and
+        50% on all off-diagonal pairs (global scale & anti-collapse).
+    """
+
+    def __init__(self, top_k_sim: int = 16):
+        super().__init__()
+        self.top_k_sim = top_k_sim
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, mu_dense: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, T, D = mu.shape
+        u = F.normalize(mu[:, 1:, :].float(), dim=-1).reshape(-1, D)  # [N, 32]
+        N = u.shape[0]
+        d_nat = 1.0 - (u @ u.T)  # [N, N]
+
+        with torch.no_grad():
+            v = F.normalize(mu_dense.detach()[:, 4:, :].float().reshape(N, 4, D), dim=-1)  # [N, 4, 32]
+            sim4 = torch.einsum("ird,jrd->ijr", v, v)  # [N, N, 4]
+            d_tgt = (1.0 - sim4).mean(dim=-1)  # [N, N]
+            eye_mask = torch.eye(N, dtype=torch.bool, device=u.device)
+            off_mask = ~eye_mask
+            k = min(self.top_k_sim, max(1, N - 1))
+            d_tgt_for_topk = d_tgt.masked_fill(eye_mask, 1e4)
+            _, sim_idx = torch.topk(d_tgt_for_topk, k=k, dim=-1, largest=False)  # [N, k]
+
+        # 50% hard/similar pairs + 50% all off-diagonal pairs (prevents collapse)
+        d_nat_sim = torch.gather(d_nat, 1, sim_idx)
+        d_tgt_sim = torch.gather(d_tgt, 1, sim_idx)
+        l_sim = F.mse_loss(d_nat_sim, d_tgt_sim)
+        l_all = F.mse_loss(d_nat[off_mask], d_tgt[off_mask])
+        loss = 0.5 * l_sim + 0.5 * l_all
+
+        with torch.no_grad():
+            dn = d_nat[off_mask]
+            dt = d_tgt[off_mask]
+            dn_c = dn - dn.mean()
+            dt_c = dt - dt.mean()
+            corr = float((dn_c * dt_c).sum() / (dn_c.norm() * dt_c.norm()).clamp_min(1e-8))
+            metrics = {
+                "dense_dist_loss": round(float(loss.item()), 5),
+                "dense_dist_sim_mae": round(float((d_nat_sim - d_tgt_sim).abs().mean().item()), 4),
+                "dense_dist_all_mae": round(float((dn - dt).abs().mean().item()), 4),
+                "dense_dist_corr": round(corr, 4),
+            }
+        return loss, metrics

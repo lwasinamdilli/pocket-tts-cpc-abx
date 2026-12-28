@@ -72,12 +72,13 @@ def main():
             "exp12-pure-cpc",
             "exp13-pure-cpc-20k",
             "exp14-optionA-cpc",
+            "exp16-audio-only-dense",
         ],
         help=(
-            "3run..exp13-pure-cpc-20k: previous grids. "
-            "exp14-optionA-cpc: Option A upgraded pure neural CPC (VTLP formant-warped targets, "
-            "right-looking k=3 conv g_mel, extended horizon k=2..8, same vs mixed negatives, "
-            "dual VTLP views, plain unmodified Pocket TTS vs +SpkBranch)."
+            "3run..exp14-optionA-cpc: previous grids. "
+            "exp16-audio-only-dense: Audit §5.1 4-run controlled audio-only ablation on plain "
+            "20.58M Pocket TTS (Control Option A, Low-Ctr w_ctr=0.05, Dense 3-Slot Phase Head, "
+            "and Dense Pairwise Cosine Distance Matching)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -123,7 +124,91 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp14-optionA-cpc":
+    if args.grid == "exp16-audio-only-dense":
+        common_optA = [
+            "--lambda-cpc50",
+            "1.5",
+            "--aux-hidden",
+            "256",
+            "--aux-lr-mult",
+            "2.0",
+            "--cpc-offsets",
+            "2,3,4,5",
+            "--vtlp-min",
+            "0.85",
+            "--vtlp-max",
+            "1.18",
+            "--freq-mask-max",
+            "6",
+            "--no-noise-gamma",
+            "--cpc-neg-mode",
+            "same",
+            "--vtlp-views",
+            "1",
+            "--cpc-start-step",
+            "200",
+            "--cpc-ramp-end",
+            "1000",
+        ]
+        jobs = [
+            {
+                "name": "exp16_ctrl_optA",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--cpc-ctr-weight",
+                    "0.30",
+                    "--cpc-fut-weight",
+                    "0.70",
+                    *common_optA,
+                ],
+            },
+            {
+                "name": "exp16_low_ctr",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--cpc-ctr-weight",
+                    "0.033333",
+                    "--cpc-fut-weight",
+                    "0.70",
+                    *common_optA,
+                ],
+            },
+            {
+                "name": "exp16_dense_slots",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2_slots",
+                    "--cpc-ctr-weight",
+                    "0.30",
+                    "--cpc-fut-weight",
+                    "0.70",
+                    "--lambda-dense",
+                    "4.0",
+                    *common_optA,
+                ],
+            },
+            {
+                "name": "exp16_dense_dist",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2_dist",
+                    "--cpc-ctr-weight",
+                    "0.30",
+                    "--cpc-fut-weight",
+                    "0.70",
+                    "--lambda-dense",
+                    "25.0",
+                    *common_optA,
+                ],
+            },
+        ]
+    elif args.grid == "exp14-optionA-cpc":
         jobs = [
             {
                 "name": "exp14_optA_vtlp_plain",

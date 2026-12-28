@@ -35,6 +35,8 @@ from losses import (
     CMVNMFCC50CPCLoss,
     CMVNMFCCKMeansLoss,
     CPCLoss,
+    DenseDistanceMatchLoss,
+    DensePhaseSlotLoss,
     DirectCenteredCPCLoss,
     Iter2KMeansLoss,
     MaskedContextMFCCLoss,
@@ -155,8 +157,15 @@ def measure_encoder_grad_norms(
         "direct_cpc", "proto_cpc",
     )
     need_h_tr = mode in ("direct_cpc", "proto_cpc")
+    need_mu_dense = mode in ("riviere_mel_v2_slots", "riviere_mel_v2_dist")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-        out = model(x_sub, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv, return_h_tr=need_h_tr)
+        out = model(
+            x_sub,
+            return_pre_tr=use_pre_tr,
+            return_h_conv=need_h_conv,
+            return_h_tr=need_h_tr,
+            return_mu_dense=need_mu_dense,
+        )
     x_hat = out["x_hat"].float()
     mu = out["mu"].float()
     l_kl = out["kl_loss"].float()
@@ -292,6 +301,11 @@ def measure_encoder_grad_norms(
             assert isinstance(aux_module, RiviereMelV2CPCLoss)
             l_rm2, _ = aux_module.forward_with_metrics(mu, x_sub)
             aux_loss = args.lambda_cpc50 * l_rm2
+        elif mode in ("riviere_mel_v2_slots", "riviere_mel_v2_dist"):
+            assert isinstance(aux_module, nn.ModuleDict)
+            l_rm2, _ = aux_module["cpc"].forward_with_metrics(mu, x_sub)
+            l_dn, _ = aux_module["dense"].forward_with_metrics(mu, out["mu_dense"])
+            aux_loss = args.lambda_cpc50 * l_rm2 + args.lambda_dense * l_dn
         elif mode == "rank_ctx_nce":
             assert isinstance(aux_module, nn.ModuleDict)
             triples = rank_triples if rank_triples is not None else aux_module["rank"].mine(x_sub, speakers)
@@ -398,6 +412,8 @@ def build_argparser() -> argparse.ArgumentParser:
             "riviere_mel",
             "riviere_mel_proto",
             "riviere_mel_v2",
+            "riviere_mel_v2_slots",
+            "riviere_mel_v2_dist",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -469,6 +485,17 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-cpc50", type=float, default=0.5, help="Weight on MuToHConv50CPCLoss (Exp 9)")
     p.add_argument("--aux-lr-mult", type=float, default=1.0, help="LR multiplier for auxiliary module params")
     p.add_argument("--vtlp-views", type=int, default=1, choices=[1, 2], help="Number of VTLP target views in riviere_mel_v2")
+    p.add_argument("--aux-hidden", type=int, default=128, help="Hidden width for RiviereMelV2CPCLoss g_mel")
+    p.add_argument("--cpc-offsets", type=str, default="2,3,4,5,6,7,8", help="50 Hz future offsets for riviere_mel_v2")
+    p.add_argument("--vtlp-min", type=float, default=0.80)
+    p.add_argument("--vtlp-max", type=float, default=1.25)
+    p.add_argument("--freq-mask-max", type=int, default=8)
+    p.add_argument("--no-noise-gamma", action="store_true", help="Disable extra broadband noise/gamma in VTLP")
+    p.add_argument("--cpc-ctr-weight", type=float, default=0.30, help="Current-position CPC weight inside riviere_mel_v2")
+    p.add_argument("--cpc-fut-weight", type=float, default=0.70, help="Future CPC weight inside riviere_mel_v2")
+    p.add_argument("--cpc-start-step", type=int, default=0, help="Optional delay before ramping cpc50/dense losses")
+    p.add_argument("--cpc-ramp-end", type=int, default=0, help="Optional ramp end step (>0 overrides warmup_steps)")
+    p.add_argument("--lambda-dense", type=float, default=0.0, help="Weight on DensePhaseSlotLoss or DenseDistanceMatchLoss")
     p.add_argument("--rank-hard-weight", type=float, default=0.5, help="Share of hard cross-spk-pos vs same-spk-neg triples")
 
     # Logging, eval & device
@@ -759,17 +786,35 @@ def main():
             latent_dim=cfg.latent_dim, hidden_dim=128, sample_rate=cfg.sample_rate, num_prototypes=128, temperature=args.cpc_temp
         ).to(device)
         aux_params = list(aux_module.parameters())
-    elif args.mode == "riviere_mel_v2":
+    elif args.mode in ("riviere_mel_v2", "riviere_mel_v2_slots", "riviere_mel_v2_dist"):
         set_seed(args.seed + 9914)
-        aux_module = RiviereMelV2CPCLoss(
+        offsets_v2 = tuple(int(x) for x in args.cpc_offsets.split(",") if x.strip())
+        cpc_v2 = RiviereMelV2CPCLoss(
             latent_dim=cfg.latent_dim,
-            hidden_dim=128,
+            hidden_dim=args.aux_hidden,
             sample_rate=cfg.sample_rate,
+            offsets_50hz=offsets_v2,
             temperature=args.cpc_temp,
             neg_mode=args.cpc_neg_mode,
             n_vtlp_views=args.vtlp_views,
+            alpha_min=args.vtlp_min,
+            alpha_max=args.vtlp_max,
+            freq_mask_max=args.freq_mask_max,
+            use_noise_gamma=not args.no_noise_gamma,
+            ctr_weight=args.cpc_ctr_weight,
+            fut_weight=args.cpc_fut_weight,
         ).to(device)
-        aux_params = list(aux_module.parameters())
+        if args.mode == "riviere_mel_v2":
+            aux_module = cpc_v2
+            aux_params = list(cpc_v2.parameters())
+        elif args.mode == "riviere_mel_v2_slots":
+            dense_mod = DensePhaseSlotLoss(latent_dim=cfg.latent_dim).to(device)
+            aux_module = nn.ModuleDict({"cpc": cpc_v2, "dense": dense_mod})
+            aux_params = list(cpc_v2.parameters()) + list(dense_mod.parameters())
+        else:
+            dense_mod = DenseDistanceMatchLoss(top_k_sim=16).to(device)
+            aux_module = nn.ModuleDict({"cpc": cpc_v2, "dense": dense_mod})
+            aux_params = list(cpc_v2.parameters())
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -919,6 +964,7 @@ def main():
         "direct_cpc", "proto_cpc",
     )
     need_h_tr = args.mode in ("direct_cpc", "proto_cpc")
+    need_mu_dense = args.mode in ("riviere_mel_v2_slots", "riviere_mel_v2_dist")
 
     for step in range(1, args.steps + 1):
         # Update cosine LR
@@ -992,8 +1038,14 @@ def main():
                 ramp_frac = min(1.0, (step - args.rank_warmup) / max(1, args.rank_ramp))
                 rank_lambda_now = rank_target_lambda * ramp_frac
 
-        # Linear warmup ramp for cpc50 (prevents 90x step-1 grad spike from F.normalize on tiny init mu)
-        cpc50_lambda_now = args.lambda_cpc50 * min(1.0, step / max(1, args.warmup_steps))
+        # Linear warmup ramp for cpc50 & dense losses (supports optional delayed start)
+        ramp_end = args.cpc_ramp_end if args.cpc_ramp_end > 0 else max(1, args.warmup_steps)
+        if step <= args.cpc_start_step:
+            ramp_mult = 0.0
+        else:
+            ramp_mult = min(1.0, (step - args.cpc_start_step) / max(1, ramp_end - args.cpc_start_step))
+        cpc50_lambda_now = args.lambda_cpc50 * ramp_mult
+        dense_lambda_now = args.lambda_dense * ramp_mult
 
         # Optional periodic encoder gradient norm diagnostic (on first micro-batch)
         gn_diag: dict[str, float] | None = None
@@ -1039,7 +1091,11 @@ def main():
         for mb_i, wav in enumerate(micro_batches):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 out = model(
-                    wav, return_pre_tr=use_pre_tr, return_h_conv=need_h_conv, return_h_tr=need_h_tr
+                    wav,
+                    return_pre_tr=use_pre_tr,
+                    return_h_conv=need_h_conv,
+                    return_h_tr=need_h_tr,
+                    return_mu_dense=need_mu_dense,
                 )
             x_hat = out["x_hat"].float()
             mu = out["mu"].float()
@@ -1166,6 +1222,19 @@ def main():
                 l_aux_weighted = cpc50_lambda_now * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {**rm2_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode in ("riviere_mel_v2_slots", "riviere_mel_v2_dist"):
+                assert isinstance(aux_module, nn.ModuleDict)
+                l_cpc_v2, rm2_m = aux_module["cpc"].forward_with_metrics(mu, wav)
+                l_dn, dn_m = aux_module["dense"].forward_with_metrics(mu, out["mu_dense"])
+                l_aux_raw = l_cpc_v2
+                l_aux_weighted = cpc50_lambda_now * l_cpc_v2 + dense_lambda_now * l_dn
+                if mb_i == 0:
+                    aux_extra = {
+                        **rm2_m,
+                        **dn_m,
+                        "cpc50_lambda": round(cpc50_lambda_now, 4),
+                        "dense_lambda": round(dense_lambda_now, 4),
+                    }
             elif args.mode == "rank_ctx_nce":
                 assert isinstance(aux_module, nn.ModuleDict)
                 triples = micro_triples[mb_i]

@@ -60,7 +60,9 @@ class CausalConv1d(nn.Module):
         return (k - 1) * d + 1
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        stride = self.conv.stride[0]
+        return self.forward_with_stride(x, stride=self.conv.stride[0])
+
+    def forward_with_stride(self, x: torch.Tensor, stride: int) -> torch.Tensor:
         t = x.shape[-1]
         assert t > 0 and t % stride == 0, f"Input length {t} must be a positive multiple of stride {stride}"
         pad_left = self._effective_kernel_size - stride
@@ -69,7 +71,16 @@ class CausalConv1d(nn.Module):
                 x = F.pad(x, (pad_left, 0), mode="replicate")
             else:
                 x = F.pad(x, (pad_left, 0), mode="constant", value=0.0)
-        return self.conv(x)
+        if stride == self.conv.stride[0]:
+            return self.conv(x)
+        return F.conv1d(
+            x,
+            self.conv.weight,
+            self.conv.bias,
+            stride=stride,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
 
 
 class CausalConvTranspose1d(nn.Module):
@@ -575,18 +586,27 @@ class PocketMimiVAE(nn.Module):
         return_pre_tr: bool = False,
         return_h_conv: bool = False,
         return_h_tr: bool = False,
+        return_mu_dense: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Encode waveform [B, 1, L] -> (mu, logvar) each shaped [B, T, 32] at 12.5 Hz.
 
         If return_pre_tr=True, also returns causal 12.5 Hz pooled SEANetEncoder features [B, T, 512].
         If return_h_conv=True, also returns raw 200 Hz SEANetEncoder features [B, 512, T*16].
         If return_h_tr=True, also returns raw 200 Hz encoder_transformer features [B, 512, T*16].
+        If return_mu_dense=True, evaluates the shared causal downsample conv at stride 4 (50 Hz)
+          and returns mu_dense [B, 4*T, 32] where mu_dense[:, 3::4, :] == mu bit-for-bit.
         """
         assert x.dim() == 3, f"Expected [B, C, L], got {tuple(x.shape)}"
         x, _ = self.pad_to_frame_size(x)
         h_conv = self.encoder(x)  # [B, 512, T * downsample_stride]
         h = self.encoder_transformer(h_conv)
-        stats = self.downsample(h)  # [B, 64, T]
+        mu_dense = None
+        if return_mu_dense and self.downsample_stride == 16 and isinstance(self.downsample, CausalConv1d):
+            stats_50 = self.downsample.forward_with_stride(h, stride=4)  # [B, 64, 4*T]
+            stats = stats_50[:, :, 3::4]  # [B, 64, T] exact match to stride-16
+            mu_dense = stats_50[:, : self.latent_dim, :].transpose(1, 2).contiguous()
+        else:
+            stats = self.downsample(h)  # [B, 64, T]
         mu, logvar = stats.chunk(2, dim=1)
         logvar = logvar.clamp(self.cfg.logvar_min, self.cfg.logvar_max)
         mu_t = mu.transpose(1, 2).contiguous()
@@ -604,6 +624,9 @@ class PocketMimiVAE(nn.Module):
             extras.append(h_conv)
         if return_h_tr:
             extras.append(h)
+        if return_mu_dense:
+            assert mu_dense is not None, "return_mu_dense requires downsample_stride == 16"
+            extras.append(mu_dense)
         if extras:
             return (mu_t, lv_t, *extras)
         return mu_t, lv_t
@@ -658,12 +681,17 @@ class PocketMimiVAE(nn.Module):
         return_pre_tr: bool = False,
         return_h_conv: bool = False,
         return_h_tr: bool = False,
+        return_mu_dense: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Full VAE forward pass."""
         orig_len = x.shape[-1]
         need_pre = return_pre_tr or self.use_speaker_branch
         enc_out = self.encode_posterior(
-            x, return_pre_tr=need_pre, return_h_conv=return_h_conv, return_h_tr=return_h_tr
+            x,
+            return_pre_tr=need_pre,
+            return_h_conv=return_h_conv,
+            return_h_tr=return_h_tr,
+            return_mu_dense=return_mu_dense,
         )
         mu, logvar = enc_out[0], enc_out[1]
         idx = 2
@@ -675,7 +703,11 @@ class PocketMimiVAE(nn.Module):
         if return_h_conv:
             h_conv = enc_out[idx]
             idx += 1
-        h_tr = enc_out[idx] if return_h_tr else None
+        h_tr = None
+        if return_h_tr:
+            h_tr = enc_out[idx]
+            idx += 1
+        mu_dense = enc_out[idx] if return_mu_dense else None
 
         spk_cond = None
         if self.use_speaker_branch and self.spk_proj is not None:
@@ -699,6 +731,8 @@ class PocketMimiVAE(nn.Module):
             out["h_conv"] = h_conv
         if return_h_tr and h_tr is not None:
             out["h_tr"] = h_tr
+        if return_mu_dense and mu_dense is not None:
+            out["mu_dense"] = mu_dense
         return out
 
     def encoder_parameters(self) -> list[nn.Parameter]:

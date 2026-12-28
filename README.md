@@ -29,7 +29,8 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 12 (Pure Decoder-Free CPC Victory!)** | **Scaled `CMVN-MFCC 50Hz` Pure CPC (`λ=1.2`, 5.3K params!)** · **`ChannelNorm` Log-Mel CPC (0 MFCCs)** | **`23.76%`** *(4k; `23.91%` @ 6k)* · **`26.37%`** *(0-MFCC)* | **`19.32%`** / `22.33%` | **`0.768 / 0.871`** / **`0.782 / 0.844`** | **PURE CPC SHATTERED THE 24% WALL!** With **only 5.3K params, zero clusters, zero SpeechRank, zero speaker IDs, and zero teacher**, pure same-clip InfoNCE CPC hit **`23.76%` @ 4k (`23.91%` @ 6k, `gap=4.34%`, `SpkSim=0.871` — project-best voice cloning!)**, beating both HuBERT Iter-1 k-means (`23.97%`) and `SpeechRank` solo (`23.93%`) — a **−13.2 pt** leap over Exp 1 Naive CPC! Pure 0-MFCC neural Log-Mel CPC hit `26.37%` (`cos=+0.20`, still falling). InfoNCE beat Online Sinkhorn Prototypes (`28.7%`) by 5 pts. |
 | **Exp 13 (20k-Step Pure CPC Scaling!)** | **0-MFCC Pure Neural Log-Mel CPC (`λ=1.2`, 35.6K params)** · **`CMVN-MFCC` Pure CPC (`λ=2.0` / plain Pocket TTS)** | **`23.68%`** *(20k, 0-MFCC!)* · **`23.42%`** *(4k best, MFCC)* · **`23.50%`** *(plain Pocket TTS!)* | **`18.16%`** / **`18.56%`** | **`0.858 / 0.915`** (`Mel 0.296`, `SI-SNR -7.7`) | **ZERO-MFCC PURE NEURAL CPC WON AT 20K!** `exp13_riviere_mel_cpc_20k` (zero MFCCs, zero clusters, zero SpeechRank, zero speaker IDs, zero teacher) dropped **monotonically every eval from 1k → 20k (`31.36% → 23.68%`, `rank=17.3`, never drifted up!)** and hit **all-time best audio & voice quality (`STOI 0.858`, `SpkSim 0.915`, `Mel 0.296`, `SI-SNR -7.74 dB`)**. Plain unmodified Pocket TTS + 5.3K-param MFCC-CPC hit `23.50%` @ 4k (matching `+SpkBranch` — speaker branch isn't even needed!), though fixed-MFCC targets saturated (`99.2%` ctr acc, `rank=24.6`) and drifted +0.8 pts by 20k. |
 | **Exp 14 (Option A Gate Check, 6k)** | **VTLP-Invariant Pure Neural CPC (`RiviereMelV2CPCLoss`, `59.1K` params, plain Pocket TTS `20.58M`)** | **`24.77%`** *(6k; beat Exp 13's `25.07%` @ 6k!)* | `21.84%` | **`0.765 / 0.836`** (`Mel 0.345`, **gap `2.93%`**; `+SpkBranch` **gap `2.55%`**!) | **CRUSHED THE SPEAKER GAP BELOW 300M WAVLM-LARGE!** VTLP formant-warped future targets cut the speaker gap nearly in half (**`4.51% → 2.55%–2.93%`**, beating 300M WavLM-6k's `3.29%`!) on **plain unmodified Pocket TTS (`20.58M`)** with zero MFCCs, zero clusters, zero speaker IDs, and zero teacher. Same-clip negatives beat mixed cross-speaker negatives by `1.6–2.8 pts` (`24.77%` vs `26.37%–27.52%`), while `k=6..8` (`2%` acc) slightly slowed within-ABX (`21.84%` vs `20.56%`). |
-| **Exp 15 (Running — Scaled 2× A100 DDP, 100k)** | **Scaled Option A Pure Neural CPC (`20.58M` plain Pocket TTS, `bs=64` DDP, streaming ~45.5k hrs)** *(MLS-Eng 44k h + LibriSpeech 960h + native 24 kHz LibriTTS-R 585h)* | *Running (0 → 100k)* | *Running* | *Running* | Full-scale 2× A100 DDP run (`train_ddp.py` + `stream_data.py`, `global_bs=64`, **7,111 hrs seen**, rolling 3.8 GB Parquet ring buffer) with clean Option A recipe (`k=2..5`, VTLP `[0.85, 1.18]`, `hidden=256`, `λ=1.5`, same-clip negs, delayed CPC ramp `200→1000`). |
+| **Exp 15 (Stopped @ 44.7k — Best @ 40k, 2× A100 DDP)** | **Scaled Option A Pure Neural CPC (`20.58M` plain Pocket TTS, `bs=64` DDP, streaming 45.5k hrs)** *(MLS-Eng + LibriSpeech-960h + 24 kHz LibriTTS-R)* | **`20.48%`** *(40k; `2,844h` seen!)* | **`18.37%`** *(LL `19.48%`; **`10.95%` @ stride-4 50 Hz!!**)* | **`0.837 / 0.875`** (`Mel 0.337`, `SI-SNR -2.11`, **gap `2.11%`**!) | **NEW ALL-TIME TEACHER-FREE RECORD (`20.48%` across, `2.11%` speaker gap — beating undistilled 8-layer Mimi `23.3%` @ 4M steps & 300M WavLM's `3.29%` gap)!** Independent audit revealed frozen Exp 15 filters **ALREADY hit `10.95%` Libri-Light within-ABX at stride-4 50 Hz** (vs public Mimi `9.39%` @ 12.5 Hz) — proving the `10.95% → 19.48%` jump is sub-80 ms aliasing (`53.2%` of phones `< 80 ms`) + `59.6%` same-phone repulsion in `l_ctr`! |
+| **Exp 16 (Running — Audio-Only Dense Audit Tests, 10k)** | **Controlled Audio-Only Ablations on `20.58M` Plain Pocket TTS** *(Control Option A, Low-Ctr `w_ctr=0.05`, Dense 3-Slot Phase Head, Dense Pairwise Distance Matching)* | *Running (0 → 10k)* | *Running* | *Running* | Strictly controlled 4-run ablation testing all 3 audio-only fixes from the Exp 15 audit (no teacher, no transcripts, no MFCCs, exact 12.5 Hz `20.58M` deployment interface). |
 
 ---
 
@@ -332,13 +333,36 @@ Fast ~2.5 hr ablation testing `RiviereMelV2CPCLoss` (`59.1K` aux params, zero MF
 
 ---
 
-### Experiment 15 (Running — 100,000 Steps, 2× A100 DDP) — Scaled Option A Pure Neural CPC Across ~45.5k Hours
+### Experiment 15 (Stopped Early @ 44.7k — Best @ 40k, 2× A100 DDP) — Scaled Option A Pure Neural CPC & Stride-4 Audit Discovery
 
-Full-scale DDP run (`train_ddp.py` + `stream_data.py`) training **plain unmodified Pocket TTS (`20.58M`)** with clean Option A VTLP pure neural CPC (`RiviereMelV2CPCLoss`: `k=2..5`, VTLP `[0.85, 1.18]`, `freq_mask_max=6`, right-looking `k=3` conv `g_mel` `hidden=256` = `140.8K` aux params, same-clip negs, `λ=1.5`, delayed CPC ramp `200→1000`, `global_bs=64` = `16×2×2`, `ema=0.995`, **7,111 hrs audio crops seen**), streaming **45% `parler-tts/mls_eng` (44k hrs) + 35% `openslr/librispeech_asr` (960h) + 20% `mythicinfinity/libritts_r` (585h native 24 kHz)** through a bounded ~3.8 GB rolling Parquet ring buffer:
+Trained **plain unmodified Pocket TTS (`20.58M`)** in 2× A100 DDP (`global_bs=64`, streaming MLS-Eng 44k hrs + LibriSpeech-960h + native 24 kHz LibriTTS-R through a bounded 3.8 GB rolling Parquet pool, **520 shards rotated, `3,179h` audio seen**, W&B run [iarx63c1](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/iarx63c1)):
 
-| Run | Hardware | Global BS / Steps | Data Stream | Live W&B Run |
+| Step (Audio Seen) | Within ABX (↓) | Across ABX (↓) | **Speaker Gap (↓)** | STOI (↑) | SpkSim (↑) | Mel / SI-SNR |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `1,000` (`71h`) | `28.32%` | `31.09%` | `2.77%` | `0.645` | `0.570` | `0.584` / `-38.1` |
+| `2,000` (`142h`) | `23.60%` | `25.93%` | `2.33%` | `0.659` | `0.622` | `0.585` / `-36.4` |
+| `4,000` (`284h`) | `20.34%` | `23.31%` | `2.96%` | `0.719` | `0.740` | `0.502` / `-29.5` |
+| `10,000` (`711h`) | `19.07%` | `21.88%` | `2.81%` | `0.771` | `0.817` | `0.422` / `-11.6` |
+| `20,000` (`1,422h`) | `18.51%` | `20.91%` | `2.40%` | `0.801` | `0.870` | `0.389` / `-6.01` |
+| `30,000` (`2,133h`) | `18.52%` | `20.72%` | `2.20%` | `0.821` | `0.869` | `0.366` / `-3.87` |
+| **`40,000` (`2,844h`, best)** | **`18.37%`** *(LL `19.48%`)* | **`20.48%`** *(all-time teacher-free best!)* | **`2.11%`** | **`0.837`** | **`0.875`** | **`0.337` / `-2.11`** |
+
+**Breakthrough Independent Audit on Exp 15 Step 40k (verified verbatim):**
+- **Mimi's `9.4%` (and CALM's `8.1%`) is *within-speaker* ABX** (Moshi §5.2): public `kyutai/mimi` semantic VQ scores **`9.39%`** upstream Libri-Light within (`8.38%` within / `9.54%` across on our scorer).
+- **Frozen Exp 15 ALREADY hits `10.95%` Libri-Light within-ABX at 50 Hz (`12.10%` within / `14.11%` across on our scorer)!** Evaluating the exact same frozen `downsample` conv at stride 4 (bit-for-bit identical at `3::4`, `max_abs_err = 0.0`) beat 4× repetition (`14.37%`) by **−3.43 pts** — proving our 2-layer causal pure-CPC encoder already learned near-Mimi phonetics, and that the `10.95% → 19.48%` loss comes from **80 ms phase aliasing** (`53.2%` of center phones last `< 80 ms`, median `60 ms`) plus **`59.6%` same-phone negative collisions** inside `l_ctr`!
+
+---
+
+### Experiment 16 (Running — 10,000 Steps) — Controlled Audio-Only Dense Sub-Frame & Low-`l_ctr` Ablation
+
+All 4 runs start from identical `init_codec_s42.pt` on **plain unmodified `20.58M` Pocket TTS** (`train-clean-100`, `bs=16`, 10k steps, evals @ `2k, 5k, 8k, 10k`, zero teacher, zero transcripts, zero MFCCs, W&B group `exp16_audio_only_dense`):
+
+| Run | GPU | Aux Params | Isolated Variable vs. Control | Live W&B Run |
 | --- | :---: | :---: | --- | --- |
-| `exp15_scale_optA_cpc_100k` | 2× A100-40GB DDP | `64` / `100,000` (`7,111h`) | MLS-Eng (44k h) + LibriSpeech-960h + LibriTTS-R (24 kHz) | [iarx63c1](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/iarx63c1) |
+| `exp16_ctrl_optA` | 0 | `140.8K` | **Exact Matched Control:** Clean Option A (`w_ctr=0.45, w_fut=1.05`, VTLP `[0.85, 1.18]`, `k=2..5`, ramp `200→1000`). | [g89fdj79](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/g89fdj79) |
+| `exp16_low_ctr` | 0 | `140.8K` | **Test #1 (Reduce `l_ctr` 9×):** `w_ctr=0.05`, holding `w_fut=1.05` fixed — tests whether `59.6%` same-phone repulsion hurt `within_ABX`. | [o6qc31fg](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/o6qc31fg) |
+| `exp16_dense_slots` | 1 | `143.9K` | **Test #2 (Dense 3-Slot Phase Head):** Control + `4.0 * DensePhaseSlotLoss` predicting past-only stride-4 slots `(0,1,2)` from normalized `μ` (`sg(mu_dense)`). | [0osbmwwr](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/0osbmwwr) |
+| `exp16_dense_dist` | 1 | `140.8K` | **Test #3 (Dense Pairwise Cosine Distance Match):** Control + `25.0 * DenseDistanceMatchLoss` matching native `d_cos(μ_i, μ_j)` to 4-slot dense `sg(d_cos)` (50% top-16 similar + 50% all pairs). | [005r25uv](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/005r25uv) |
 
 ---
 
