@@ -1869,6 +1869,13 @@ class CMVNMFCC50CPCLoss(nn.Module):
         self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
         for h in self.delta_heads:
             nn.init.zeros_(h.weight)
+        self.last_metrics: dict[str, float] = {}
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        """DDP-safe forward returning only the scalar loss tensor (metrics cached in self.last_metrics)."""
+        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        self.last_metrics = metrics
+        return loss
 
     def forward_with_metrics(
         self, mu: torch.Tensor, wav_24k: torch.Tensor
@@ -1985,6 +1992,13 @@ class RiviereChannelNormCPCLoss(nn.Module):
         self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
         for h in self.delta_heads:
             nn.init.zeros_(h.weight)
+        self.last_metrics: dict[str, float] = {}
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        """DDP-safe forward returning only the scalar loss tensor (metrics cached in self.last_metrics)."""
+        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        self.last_metrics = metrics
+        return loss
 
     def forward_with_metrics(
         self, mu: torch.Tensor, wav_24k: torch.Tensor
@@ -2108,6 +2122,13 @@ class SinkhornMFCC50CPCLoss(nn.Module):
         self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
         for h in self.delta_heads:
             nn.init.zeros_(h.weight)
+        self.last_metrics: dict[str, float] = {}
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        """DDP-safe forward returning only the scalar loss tensor (metrics cached in self.last_metrics)."""
+        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        self.last_metrics = metrics
+        return loss
 
     def forward_with_metrics(
         self, mu: torch.Tensor, wav_24k: torch.Tensor
@@ -2209,6 +2230,13 @@ class RiviereMelCPCLoss(nn.Module):
         self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
         for h in self.delta_heads:
             nn.init.zeros_(h.weight)
+        self.last_metrics: dict[str, float] = {}
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        """DDP-safe forward returning only the scalar loss tensor (metrics cached in self.last_metrics)."""
+        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        self.last_metrics = metrics
+        return loss
 
     def forward_with_metrics(
         self, mu: torch.Tensor, wav_24k: torch.Tensor
@@ -2303,6 +2331,13 @@ class RiviereMelProtoCPCLoss(nn.Module):
         self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
         for h in self.delta_heads:
             nn.init.zeros_(h.weight)
+        self.last_metrics: dict[str, float] = {}
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        """DDP-safe forward returning only the scalar loss tensor (metrics cached in self.last_metrics)."""
+        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        self.last_metrics = metrics
+        return loss
 
     def forward_with_metrics(
         self, mu: torch.Tensor, wav_24k: torch.Tensor
@@ -2430,6 +2465,7 @@ class _VTLPLogMel50Hz(nn.Module):
         target_t: int,
         alpha_min: float = 0.80,
         alpha_max: float = 1.25,
+        use_noise_gamma: bool = True,
     ) -> torch.Tensor:
         B, F_bins, T_in = spec_mag.shape
         device = spec_mag.device
@@ -2459,12 +2495,13 @@ class _VTLPLogMel50Hz(nn.Module):
         else:
             mel = F.pad(mel, (0, 0, 0, target_t - mel.shape[1]), mode="replicate")
 
-        # Non-linear dynamic perturbation before log (does NOT cancel under CMVN!)
-        mel_rms = mel.mean(dim=(1, 2), keepdim=True).clamp_min(1e-5)
-        eps = torch.empty(B, 1, 1, device=device).uniform_(0.0, 0.02)
-        mel = mel + eps * mel_rms * torch.rand_like(mel)
-        gamma = torch.empty(B, 1, 1, device=device).uniform_(0.80, 1.20)
-        mel = mel.clamp_min(1e-5).pow(gamma)
+        # Optional non-linear dynamic perturbation before log (for mixed cross-batch negs)
+        if use_noise_gamma:
+            mel_rms = mel.mean(dim=(1, 2), keepdim=True).clamp_min(1e-5)
+            eps = torch.empty(B, 1, 1, device=device).uniform_(0.0, 0.02)
+            mel = mel + eps * mel_rms * torch.rand_like(mel)
+            gamma = torch.empty(B, 1, 1, device=device).uniform_(0.80, 1.20)
+            mel = mel.clamp_min(1e-5).pow(gamma)
 
         lm = _clip_cmvn(torch.log(mel.clamp_min(1e-5)))  # [B, target_t, n_mels]
 
@@ -2505,6 +2542,10 @@ class RiviereMelV2CPCLoss(nn.Module):
         exclude_radius: int = 2,
         neg_mode: str = "same",
         n_vtlp_views: int = 1,
+        alpha_min: float = 0.80,
+        alpha_max: float = 1.25,
+        freq_mask_max: int = 8,
+        use_noise_gamma: bool = True,
     ):
         super().__init__()
         assert neg_mode in ("same", "mixed"), f"Unsupported neg_mode: {neg_mode}"
@@ -2514,7 +2555,10 @@ class RiviereMelV2CPCLoss(nn.Module):
         self.exclude_radius = exclude_radius
         self.neg_mode = neg_mode
         self.n_vtlp_views = n_vtlp_views
-        self.mel = _VTLPLogMel50Hz(sample_rate=sample_rate, n_mels=80)
+        self.alpha_min = alpha_min
+        self.alpha_max = alpha_max
+        self.use_noise_gamma = use_noise_gamma
+        self.mel = _VTLPLogMel50Hz(sample_rate=sample_rate, n_mels=80, freq_mask_max=freq_mask_max)
         # Right-looking 3-frame conv (output s sees ONLY [s, s+1, s+2] -> 0.000 backward leak!)
         self.conv_in = nn.Conv1d(80, hidden_dim, kernel_size=3)
         self.ln1 = nn.LayerNorm(hidden_dim)
@@ -2524,6 +2568,13 @@ class RiviereMelV2CPCLoss(nn.Module):
         self.delta_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in offsets_50hz])
         for h in self.delta_heads:
             nn.init.zeros_(h.weight)
+        self.last_metrics: dict[str, float] = {}
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        """DDP-safe forward returning only the scalar loss tensor (metrics cached in self.last_metrics)."""
+        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        self.last_metrics = metrics
+        return loss
 
     def _encode_mel(self, lm50: torch.Tensor) -> torch.Tensor:
         # lm50: [B, T50, 80] -> right-pad 2 frames so conv_in output[s] depends ONLY on [s, s+1, s+2]
@@ -2570,7 +2621,7 @@ class RiviereMelV2CPCLoss(nn.Module):
                 fl = logits_k.reshape(B * Q, C50)
                 fy = pos.repeat(B)
                 fut_losses.append(F.cross_entropy(fl, fy))
-                if k in (2, 3, 5, 8):
+                if len(self.offsets) <= 4 or k in (2, 3, 5, 8):
                     with torch.no_grad():
                         metrics[f"rmv2_acc_k{k}"] = round(100.0 * (fl.argmax(dim=-1) == fy).float().mean().item(), 2)
         else:
@@ -2600,7 +2651,7 @@ class RiviereMelV2CPCLoss(nn.Module):
                 excl = same_clip_mat & (dist > 0) & (dist <= self.exclude_radius)
                 logits_k = logits_k.masked_fill(excl, -1e4)
                 fut_losses.append(F.cross_entropy(logits_k, fy))
-                if k in (2, 3, 5, 8):
+                if len(self.offsets) <= 4 or k in (2, 3, 5, 8):
                     with torch.no_grad():
                         metrics[f"rmv2_acc_k{k}"] = round(100.0 * (logits_k.argmax(dim=-1) == fy).float().mean().item(), 2)
 
@@ -2618,19 +2669,30 @@ class RiviereMelV2CPCLoss(nn.Module):
         _, T, _ = mu.shape
         spec_mag, target_t = self.mel.stft_mag(wav_24k)
 
-        # t in [1 .. T-4] -> Q = T-4 (46 for T=50); max s = 4*46+3+8 = 195 -> s+2=197 < 200 (zero edge pad!)
-        t_end = T - 3
+        # Reserve enough tail frames so max offset + 2-frame right-looking conv stays in bounds
+        tail_frames = 2 if max(self.offsets) <= 5 else 3
+        t_end = T - tail_frames
         mu_q = mu[:, 1:t_end, :].float()
         q0 = F.normalize(mu_q, dim=-1)
         qk_list = [F.normalize(mu_q + head(mu_q), dim=-1) for head in self.delta_heads]
 
         if self.n_vtlp_views == 1:
-            lm50 = self.mel.sample_view(spec_mag, target_t, alpha_min=0.80, alpha_max=1.25)
+            lm50 = self.mel.sample_view(
+                spec_mag,
+                target_t,
+                alpha_min=self.alpha_min,
+                alpha_max=self.alpha_max,
+                use_noise_gamma=self.use_noise_gamma,
+            )
             return self._loss_for_view(mu_q, q0, qk_list, lm50, T)
 
         # Stratified dual VTLP views: guaranteed both shorter-vocal-tract (up) & longer-vocal-tract (down)!
-        lm_up = self.mel.sample_view(spec_mag, target_t, alpha_min=0.80, alpha_max=1.02)
-        lm_dn = self.mel.sample_view(spec_mag, target_t, alpha_min=0.98, alpha_max=1.25)
+        lm_up = self.mel.sample_view(
+            spec_mag, target_t, alpha_min=self.alpha_min, alpha_max=1.02, use_noise_gamma=self.use_noise_gamma
+        )
+        lm_dn = self.mel.sample_view(
+            spec_mag, target_t, alpha_min=0.98, alpha_max=self.alpha_max, use_noise_gamma=self.use_noise_gamma
+        )
         l1, m1 = self._loss_for_view(mu_q, q0, qk_list, lm_up, T)
         l2, m2 = self._loss_for_view(mu_q, q0, qk_list, lm_dn, T)
         total = 0.5 * (l1 + l2)

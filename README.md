@@ -29,6 +29,7 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 12 (Pure Decoder-Free CPC Victory!)** | **Scaled `CMVN-MFCC 50Hz` Pure CPC (`λ=1.2`, 5.3K params!)** · **`ChannelNorm` Log-Mel CPC (0 MFCCs)** | **`23.76%`** *(4k; `23.91%` @ 6k)* · **`26.37%`** *(0-MFCC)* | **`19.32%`** / `22.33%` | **`0.768 / 0.871`** / **`0.782 / 0.844`** | **PURE CPC SHATTERED THE 24% WALL!** With **only 5.3K params, zero clusters, zero SpeechRank, zero speaker IDs, and zero teacher**, pure same-clip InfoNCE CPC hit **`23.76%` @ 4k (`23.91%` @ 6k, `gap=4.34%`, `SpkSim=0.871` — project-best voice cloning!)**, beating both HuBERT Iter-1 k-means (`23.97%`) and `SpeechRank` solo (`23.93%`) — a **−13.2 pt** leap over Exp 1 Naive CPC! Pure 0-MFCC neural Log-Mel CPC hit `26.37%` (`cos=+0.20`, still falling). InfoNCE beat Online Sinkhorn Prototypes (`28.7%`) by 5 pts. |
 | **Exp 13 (20k-Step Pure CPC Scaling!)** | **0-MFCC Pure Neural Log-Mel CPC (`λ=1.2`, 35.6K params)** · **`CMVN-MFCC` Pure CPC (`λ=2.0` / plain Pocket TTS)** | **`23.68%`** *(20k, 0-MFCC!)* · **`23.42%`** *(4k best, MFCC)* · **`23.50%`** *(plain Pocket TTS!)* | **`18.16%`** / **`18.56%`** | **`0.858 / 0.915`** (`Mel 0.296`, `SI-SNR -7.7`) | **ZERO-MFCC PURE NEURAL CPC WON AT 20K!** `exp13_riviere_mel_cpc_20k` (zero MFCCs, zero clusters, zero SpeechRank, zero speaker IDs, zero teacher) dropped **monotonically every eval from 1k → 20k (`31.36% → 23.68%`, `rank=17.3`, never drifted up!)** and hit **all-time best audio & voice quality (`STOI 0.858`, `SpkSim 0.915`, `Mel 0.296`, `SI-SNR -7.74 dB`)**. Plain unmodified Pocket TTS + 5.3K-param MFCC-CPC hit `23.50%` @ 4k (matching `+SpkBranch` — speaker branch isn't even needed!), though fixed-MFCC targets saturated (`99.2%` ctr acc, `rank=24.6`) and drifted +0.8 pts by 20k. |
 | **Exp 14 (Option A Gate Check, 6k)** | **VTLP-Invariant Pure Neural CPC (`RiviereMelV2CPCLoss`, `59.1K` params, plain Pocket TTS `20.58M`)** | **`24.77%`** *(6k; beat Exp 13's `25.07%` @ 6k!)* | `21.84%` | **`0.765 / 0.836`** (`Mel 0.345`, **gap `2.93%`**; `+SpkBranch` **gap `2.55%`**!) | **CRUSHED THE SPEAKER GAP BELOW 300M WAVLM-LARGE!** VTLP formant-warped future targets cut the speaker gap nearly in half (**`4.51% → 2.55%–2.93%`**, beating 300M WavLM-6k's `3.29%`!) on **plain unmodified Pocket TTS (`20.58M`)** with zero MFCCs, zero clusters, zero speaker IDs, and zero teacher. Same-clip negatives beat mixed cross-speaker negatives by `1.6–2.8 pts` (`24.77%` vs `26.37%–27.52%`), while `k=6..8` (`2%` acc) slightly slowed within-ABX (`21.84%` vs `20.56%`). |
+| **Exp 15 (Running — Scaled 2× A100 DDP, 100k)** | **Scaled Option A Pure Neural CPC (`20.58M` plain Pocket TTS, `bs=64` DDP, streaming ~45.5k hrs)** *(MLS-Eng 44k h + LibriSpeech 960h + native 24 kHz LibriTTS-R 585h)* | *Running (0 → 100k)* | *Running* | *Running* | Full-scale 2× A100 DDP run (`train_ddp.py` + `stream_data.py`, `global_bs=64`, **7,111 hrs seen**, rolling 3.8 GB Parquet ring buffer) with clean Option A recipe (`k=2..5`, VTLP `[0.85, 1.18]`, `hidden=256`, `λ=1.5`, same-clip negs, delayed CPC ramp `200→1000`). |
 
 ---
 
@@ -331,10 +332,22 @@ Fast ~2.5 hr ablation testing `RiviereMelV2CPCLoss` (`59.1K` aux params, zero MF
 
 ---
 
+### Experiment 15 (Running — 100,000 Steps, 2× A100 DDP) — Scaled Option A Pure Neural CPC Across ~45.5k Hours
+
+Full-scale DDP run (`train_ddp.py` + `stream_data.py`) training **plain unmodified Pocket TTS (`20.58M`)** with clean Option A VTLP pure neural CPC (`RiviereMelV2CPCLoss`: `k=2..5`, VTLP `[0.85, 1.18]`, `freq_mask_max=6`, right-looking `k=3` conv `g_mel` `hidden=256` = `140.8K` aux params, same-clip negs, `λ=1.5`, delayed CPC ramp `200→1000`, `global_bs=64` = `16×2×2`, `ema=0.995`, **7,111 hrs audio crops seen**), streaming **45% `parler-tts/mls_eng` (44k hrs) + 35% `openslr/librispeech_asr` (960h) + 20% `mythicinfinity/libritts_r` (585h native 24 kHz)** through a bounded ~3.8 GB rolling Parquet ring buffer:
+
+| Run | Hardware | Global BS / Steps | Data Stream | Live W&B Run |
+| --- | :---: | :---: | --- | --- |
+| `exp15_scale_optA_cpc_100k` | 2× A100-40GB DDP | `64` / `100,000` (`7,111h`) | MLS-Eng (44k h) + LibriSpeech-960h + LibriTTS-R (24 kHz) | [iarx63c1](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/iarx63c1) |
+
+---
+
 ## Repository Layout
 
 - `mimi_vae.py` — Pocket TTS 20.58M causal continuous VAE (+ optional decoder speaker branch and leak-free `encode_masked_from_conv`).
-- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large & Mini-HuBERT distillation, CPC, Voice-Shifted InfoNCE, BEST-RQ, CMVN-MFCC & Iter-2 k-means, and leak-free Masked Context heads (`MaskedContextNCELoss`, `MaskedContextMFCCLoss`).
+- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large & Mini-HuBERT distillation, CPC, `CMVNMFCC50CPCLoss`, `RiviereMelCPCLoss`, and Option A VTLP `RiviereMelV2CPCLoss`.
+- `stream_data.py` — Bounded ~3.8 GB rolling multi-dataset Hugging Face Parquet streamer (MLS-Eng 44k hrs + LibriSpeech 960h + native 24 kHz LibriTTS-R) with per-worker 512-crop shuffle reservoirs.
+- `train_ddp.py` — Multi-GPU DDP training loop (`torchrun`) with GAN-safe DDP reducer wiring, delayed CPC ramp, rolling shard streaming, EMA, W&B audio/ABX logging, and full resumable checkpointing.
 - `speech_rank.py` — Zero-parameter cross-speaker acoustic ranking loss (`SpeechRankLoss`).
 - `train_mini_hubert.py` — Standalone 15.8M bidirectional Mini-HuBERT pretrained from scratch on `train-clean-100`.
 - `fit_cmvn_kmeans.py` / `fit_iter2_kmeans.py` — Offline k-means codebook builders for HuBERT Iter-1 and Iter-2.
