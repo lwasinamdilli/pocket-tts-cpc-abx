@@ -31,7 +31,8 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 14 (Option A Gate Check, 6k)** | **VTLP-Invariant Pure Neural CPC (`RiviereMelV2CPCLoss`, `59.1K` params, plain Pocket TTS `20.58M`)** | **`24.77%`** *(6k; beat Exp 13's `25.07%` @ 6k!)* | `21.84%` | **`0.765 / 0.836`** (`Mel 0.345`, **gap `2.93%`**; `+SpkBranch` **gap `2.55%`**!) | **CRUSHED THE SPEAKER GAP BELOW 300M WAVLM-LARGE!** VTLP formant-warped future targets cut the speaker gap nearly in half (**`4.51% → 2.55%–2.93%`**, beating 300M WavLM-6k's `3.29%`!) on **plain unmodified Pocket TTS (`20.58M`)** with zero MFCCs, zero clusters, zero speaker IDs, and zero teacher. Same-clip negatives beat mixed cross-speaker negatives by `1.6–2.8 pts` (`24.77%` vs `26.37%–27.52%`), while `k=6..8` (`2%` acc) slightly slowed within-ABX (`21.84%` vs `20.56%`). |
 | **Exp 15 (Stopped @ 44.7k — Best @ 40k, 2× A100 DDP)** | **Scaled Option A Pure Neural CPC (`20.58M` plain Pocket TTS, `bs=64` DDP, streaming 45.5k hrs)** *(MLS-Eng + LibriSpeech-960h + 24 kHz LibriTTS-R)* | **`20.48%`** *(40k; `2,844h` seen!)* | **`18.37%`** *(LL `19.48%`; **`10.95%` @ stride-4 50 Hz!!**)* | **`0.837 / 0.875`** (`Mel 0.337`, `SI-SNR -2.11`, **gap `2.11%`**!) | **NEW ALL-TIME TEACHER-FREE RECORD (`20.48%` across, `2.11%` speaker gap — beating undistilled 8-layer Mimi `23.3%` @ 4M steps & 300M WavLM's `3.29%` gap)!** Independent audit revealed frozen Exp 15 filters **ALREADY hit `10.95%` Libri-Light within-ABX at stride-4 50 Hz** (vs public Mimi `9.39%` @ 12.5 Hz) — proving the `10.95% → 19.48%` jump is sub-80 ms aliasing (`53.2%` of phones `< 80 ms`) + `59.6%` same-phone repulsion in `l_ctr`! |
 | **Exp 16 (Audio-Only Dense Audit Tests, 10k)** | **Matched Control (`exp16_ctrl_optA`)** beat Low-Ctr (`w_ctr=0.05`), Dense 3-Slot Head, & Dense Distance Match *(plain `20.58M` Pocket TTS, 100h)* | **`23.16%`** *(Control @ 10k!)* · `23.75%` *(Slots)* · `24.85%` *(Low-Ctr)* · `31.45%` *(Dist)* | **`20.16%`** | **`0.803 / 0.862`** (`Mel 0.331`, `gap 3.00%`) | **CONTROL BEAT ALL 3 AUDIO-ONLY DENSE FIXES CLEANLY!** Cutting `l_ctr` 9× triggered right-edge collapse (`41.3% → 53.7%` energy in last 20 ms) and bounced ABX up (`21.08% → 22.07%`); Dense 3-Slot Head & Dense Distance Match pulled `26.6%–41.8%` of `downsample` energy into the *previous* 80 ms frame, blurring boundaries (`+0.7` to `+7.4` pts worse). Confirms Option A Control is already near-optimal for single-stage audio-only CPC at 12.5 Hz. |
-| **Exp 17 (Running — Native 25 Hz vs 12.5 Hz, 10k)** | **Native `25 Hz` Pure Neural VTLP-CPC** *(fixed `K=32`, `λ=1.5` & `2.5`, plus `K=16` control vs matched `12.5 Hz` control, 100% audio-only)* | *Running (0 → 10k)* | *Running* | *Running* | Controlled native `25 Hz` (`40 ms`) vs `12.5 Hz` (`80 ms`) experiment following `rate_notes.md`: fixed encoder `downsample` `K=32` (identical encoder init weights!), exact physical-time `50/Hz` CPC (`gk=2`, `±40 ms` exclusion, `0.000e+00` leak). |
+| **Exp 17 (Native 25 Hz vs 12.5 Hz, 10k)** | **Native `25 Hz` Pure Neural VTLP-CPC** *(`K=16, λ=1.5` & `K=32, λ=2.5` vs `12.5 Hz` ctrl, 100h, 100% audio-only)* | **`14.87%`** *(K=32, λ=2.5)* · **`15.14%`** *(K=16, λ=1.5)* vs `22.87%` *(12.5 Hz)* | **`11.98%`** / **`12.03%`** *(LL **`11.58%` / `11.62%`**; **`10.53%`** @ 50 Hz!)* | **`0.852 / 0.903`** (`Mel 0.300`, **`SI-SNR -5.90`**, `gap 2.89%–3.10%`) | **MASSIVE REAL PHONETIC BREAKTHROUGH!** On the **exact same 50 Hz common grid**, native `25 Hz (K=16)` beat `12.5 Hz` control by **−5.36 pts** (`15.89% → 10.53%` upstream Libri-Light) and in just 10k/100h **already beat** 40k/45.5kh Exp 15 (`14.37%` @ 50 Hz; `13.07%` post-hoc 25 Hz), while smashing audio (`STOI 0.852`, `SpkSim 0.903`, `SI-SNR -5.9 dB`). Both `K=16` (`−0.44` ABX, `+4.9 dB` SI-SNR) and `λ=2.5` (`−0.49` within / `−0.73` across, zero STOI cost) won independently! |
+| **Exp 18 (Running — Scaled 25 Hz Audio-Only, 100k DDP)** | **Scaled Native `25 Hz` Pure Neural VTLP-CPC** *(`20.05M` Pocket TTS, `K=16, S=8, λ=2.5`, `bs=64` 2× A100 DDP, streaming 45.5k hrs, 100% audio-only)* | *Running (0 → 100k)* | *Running* | *Running* | Combines both Exp 17 winners (`25 Hz + K=16 + λ=2.5`) at 4× batch (`bs=64`) × 10× steps (`100k`, `7,111h` seen) on 45,500+ hrs of MLS-Eng + LibriSpeech-960h + 24 kHz LibriTTS-R, targeting `< 9.4%` native Libri-Light within-ABX completely teacher-free! W&B: [vorj4huo](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/vorj4huo). |
 
 ---
 
@@ -373,25 +374,41 @@ All 4 runs started from identical `init_codec_s42.pt` on **plain unmodified `20.
 
 ---
 
-### Experiment 17 (Running — 10,000 Steps) — Native `25 Hz` vs. `12.5 Hz` Pure Neural VTLP-CPC (Audio-Only)
+### Experiment 17 (Complete — 10,000 Steps) — Native `25 Hz` vs. `12.5 Hz` Pure Neural VTLP-CPC (Audio-Only)
 
-Following the rate audit (`rate_notes.md`: frozen Exp 15 hit `13.07%` Libri-Light within on `25 Hz` and `10.944%` repeated on `50 Hz`, matching fresh `50 Hz` `10.946%` at half the sequence length), Exp 17 trains native `25 Hz` codecs from scratch against a matched `12.5 Hz` control (`train-clean-100`, `bs=16`, 10k steps, evals @ `2k, 5k, 8k, 10k`, zero teacher, zero transcripts, zero MFCCs, W&B group `exp17_rate_25hz`):
+Following the rate audit (`rate_notes.md`: frozen Exp 15 hit `13.07%` Libri-Light within on `25 Hz` and `10.944%` repeated on `50 Hz`, matching fresh `50 Hz` `10.946%` at half the sequence length), Exp 17 trained native `25 Hz` codecs from scratch against a matched `12.5 Hz` control (`train-clean-100`, `bs=16`, 10k steps, zero teacher, zero transcripts, zero MFCCs, W&B group `exp17_rate_25hz`):
 
-| Run | GPU | Rate / `downsample (K, S)` | `g_mel` Kernel / `l_ctr` Excl. | `λ_cpc` | Live W&B Run |
-| --- | :---: | :---: | :---: | :---: | --- |
-| `exp17_12hz_ctrl` | 0 | `12.5 Hz` / `(32, 16)` | `3` (60 ms) / `0` | `1.5` | [s5i9c7xb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/s5i9c7xb) |
-| `exp17_25hz_k32` | 0 | **`25.0 Hz`** / `(32, 8)` | `2` (40 ms) / `±1` (±40 ms) | `1.5` | [cd7at6jr](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/cd7at6jr) |
-| `exp17_25hz_k32_lam25` | 1 | **`25.0 Hz`** / `(32, 8)` | `2` (40 ms) / `±1` (±40 ms) | **`2.5`** | [44or12fj](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/44or12fj) |
-| `exp17_25hz_k16_native` | 1 | **`25.0 Hz`** / `(16, 8)` | `2` (40 ms) / `±1` (±40 ms) | `1.5` | [l5kp9ct8](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/l5kp9ct8) |
+| Run | Rate / `(K, S)` / `λ` | Project Within / Across (Gap) | LL Native (↓) | **LL Common 50 Hz (↓)** | STOI / SpkSim | Mel / SI-SNR | W&B Run |
+| --- | :---: | :---: | ---: | ---: | :---: | :---: | --- |
+| `exp17_12hz_ctrl` | `12.5 Hz / (32,16) / 1.5` | `19.77% / 22.87%` (`3.10%`) | `21.44%` | `15.89%` | `0.815 / 0.880` | `0.326 / -20.12` | [s5i9c7xb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/s5i9c7xb) |
+| `exp17_25hz_k32` | `25.0 Hz / (32,8) / 1.5` | `12.47% / 15.60%` (`3.13%`) | `11.99%` | `11.23%` | `0.842 / 0.895` | `0.311 / -10.78` | [cd7at6jr](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/cd7at6jr) |
+| **`exp17_25hz_k32_lam25`** | `25.0 Hz / (32,8) / 2.5` | **`11.98% / 14.87%` (`2.89%`)** | **`11.58%`** | `10.59%` | `0.841 / 0.899` | `0.307 / -11.52` | [44or12fj](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/44or12fj) |
+| **`exp17_25hz_k16_native`** | **`25.0 Hz / (16,8) / 1.5`** | **`12.03% / 15.14%`** (`3.10%`) | `11.62%` | **`10.53%`** | **`0.852 / 0.903`** | **`0.300 / -5.90`** | [l5kp9ct8](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/l5kp9ct8) |
+| *Exp 15 `40k` (16× budget, ref)* | *`12.5 Hz / (32,16) / 1.5`* | *`18.37% / 20.48%` (`2.11%`)* | *`19.48%`* | *`14.37%` (`10.95%` stride-8)* | *`0.837 / 0.875`* | *`0.337 / -2.11`* | [iarx63c1](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/iarx63c1) |
+| *Public Mimi semantic VQ (ref)* | *`12.5 Hz` (WavLM, 4M)* | *`8.38% / 9.54%` (`1.16%`)* | *`9.39%`* | *`6.53%` (`6.57%` @ 25 Hz)* | — | — | — |
+
+**Key Takeaways from Exp 17:**
+1. **Genuine phonetic leap (not just grid resolution):** Holding `K=32, λ=1.5` fixed, native `25 Hz` beat `12.5 Hz` by **−4.66 pts on the exact same 50 Hz grid** (`15.89% → 11.23%` upstream Libri-Light) and **−5.36 pts** with native `K=16` (`15.89% → 10.53%`). With just `178h` audio seen, native `25 Hz` beat our 16× larger 40k-step Exp 15 model even after its post-hoc stride-8 readout (`13.07%` native / `10.95%` @ 50 Hz).
+2. **Both `K=16` and `λ=2.5` are independent, zero-tradeoff wins at `25 Hz`:**
+   - `K=16` (`2×stride = 80 ms`, matching Mimi's exact design) beat `K=32` (`160 ms`) on every single metric: `−0.44` within / `−0.46` across ABX (`−0.70` pts on 50 Hz LL), `+0.010` STOI (`0.852`), `+0.008` SpkSim (`0.903`), `−0.011` Mel (`0.300`), and **`+4.88 dB` SI-SNR (`−5.90 dB`)**.
+   - `λ=2.5` beat `λ=1.5` by `−0.49` within / `−0.73` across ABX (`−0.64` pts on 50 Hz LL) and tightened speaker gap (`3.13% → 2.89%`) with **zero audio degradation** (`STOI 0.841`, `SpkSim 0.899`, `Mel 0.307`).
+
+---
+
+### Experiment 18 (Running — 100,000 Steps, 2× A100 DDP) — Scaled Audio-Only Native `25 Hz` Pocket TTS
+
+Combines both Exp 17 winners (**`25.0 Hz`, `K=16, S=8`, `λ=2.5`**) on plain Pocket TTS (`20.05M`, causal 32-D Gaussian VAE, 100% audio-only, zero teacher, zero transcripts, zero MFCCs) scaled to **100,000 steps × `global_bs=64` (`7,111` audio-hours seen)** streaming 45,500+ hrs of MLS-Eng + LibriSpeech-960h + native 24 kHz LibriTTS-R (`train_ddp.py`, `bf16`, evals @ `2k, 5k, 10k, ...`, milestones @ `20k, 40k, 60k, 80k, 100k`):
+- **Live W&B Run:** [`exp18_scale_25hz_cpc` (`vorj4huo`)](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/vorj4huo)
 
 ---
 
 ## Repository Layout
 
-- `mimi_vae.py` — Pocket TTS 20.58M causal continuous VAE (+ optional decoder speaker branch and leak-free `encode_masked_from_conv`).
-- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large & Mini-HuBERT distillation, CPC, `CMVNMFCC50CPCLoss`, `RiviereMelCPCLoss`, and Option A VTLP `RiviereMelV2CPCLoss`.
+- `mimi_vae.py` — Pocket TTS 20.58M causal continuous VAE (configurable `frame_rate` & `downsample_kernel_size`, optional decoder speaker branch, leak-free `encode_masked_from_conv`).
+- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large & Mini-HuBERT distillation, CPC, `CMVNMFCC50CPCLoss`, `RiviereMelCPCLoss`, and rate-generalized Option A VTLP `RiviereMelV2CPCLoss`.
 - `stream_data.py` — Bounded ~3.8 GB rolling multi-dataset Hugging Face Parquet streamer (MLS-Eng 44k hrs + LibriSpeech 960h + native 24 kHz LibriTTS-R) with per-worker 512-crop shuffle reservoirs.
-- `train_ddp.py` — Multi-GPU DDP training loop (`torchrun`) with GAN-safe DDP reducer wiring, delayed CPC ramp, rolling shard streaming, EMA, W&B audio/ABX logging, and full resumable checkpointing.
+- `train_ddp.py` — Multi-GPU DDP training loop (`torchrun`) supporting variable frame rates (`12.5/25/50 Hz`) with GAN-safe DDP reducer wiring, delayed CPC ramp, rolling shard streaming, EMA, W&B audio/ABX logging, and resumable checkpointing.
+- `eval_rate_parity.py` — Upstream Libri-Light `within` ABX rate-parity evaluator across native, 25 Hz, and 50 Hz common grids.
 - `speech_rank.py` — Zero-parameter cross-speaker acoustic ranking loss (`SpeechRankLoss`).
 - `train_mini_hubert.py` — Standalone 15.8M bidirectional Mini-HuBERT pretrained from scratch on `train-clean-100`.
 - `fit_cmvn_kmeans.py` / `fit_iter2_kmeans.py` — Offline k-means codebook builders for HuBERT Iter-1 and Iter-2.

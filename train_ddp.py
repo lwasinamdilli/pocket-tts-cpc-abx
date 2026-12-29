@@ -61,6 +61,13 @@ def parse_args() -> argparse.Namespace:
 
     # Model & batching
     p.add_argument("--model-size", type=str, default="pocket", choices=["pocket", "calm"])
+    p.add_argument("--frame-rate", type=float, default=12.5, help="Codec output frame rate in Hz (12.5, 25.0, or 50.0)")
+    p.add_argument(
+        "--downsample-kernel",
+        type=int,
+        default=None,
+        help="Explicit encoder downsample kernel size (default None -> 2*stride, e.g. 16 at 25Hz, 32 at 12.5Hz)",
+    )
     p.add_argument("--speaker-branch", action="store_true")
     p.add_argument("--crop-sec", type=float, default=4.0)
     p.add_argument("--batch-size", type=int, default=32, help="Per-GPU micro-batch size")
@@ -102,6 +109,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--use-noise-gamma", action="store_true", help="Add broadband noise & gamma perturbation")
     p.add_argument("--cpc-neg-mode", type=str, default="same", choices=["same", "mixed"])
     p.add_argument("--vtlp-views", type=int, default=1, choices=[1, 2])
+    p.add_argument("--cpc-ctr-weight", type=float, default=0.30)
+    p.add_argument("--cpc-fut-weight", type=float, default=0.70)
 
     # Logging & evaluation
     p.add_argument("--log-every", type=int, default=50)
@@ -236,16 +245,32 @@ def main() -> None:
             name=args.run_name,
             dir=wb_dir,
             config=cfg_dict,
-            tags=["ddp", "optionA", "riviere_mel_v2", "scaled", args.model_size],
+            tags=[
+                "ddp",
+                "optionA",
+                "riviere_mel_v2",
+                "scaled",
+                args.model_size,
+                f"{args.frame_rate:g}hz",
+                f"K{args.downsample_kernel or int(round(2 * (200.0 / args.frame_rate)))}",
+            ],
         )
         print(f"[{args.run_name}] W&B run initialized: {wb_run.url}", flush=True)
 
     # Build identical seeded model / discriminator / Option A pure CPC module across all ranks
     set_seed(args.seed)
     cfg = (
-        MimiVAEConfig.pocket(use_speaker_branch=args.speaker_branch)
+        MimiVAEConfig.pocket(
+            use_speaker_branch=args.speaker_branch,
+            frame_rate=args.frame_rate,
+            downsample_kernel_size=args.downsample_kernel,
+        )
         if args.model_size == "pocket"
-        else MimiVAEConfig.calm_speech(use_speaker_branch=args.speaker_branch)
+        else MimiVAEConfig.calm_speech(
+            use_speaker_branch=args.speaker_branch,
+            frame_rate=args.frame_rate,
+            downsample_kernel_size=args.downsample_kernel,
+        )
     )
     model = PocketMimiVAE(cfg).to(device)
     disc = MultiScaleSTFTDiscriminator().to(device)
@@ -256,6 +281,7 @@ def main() -> None:
         latent_dim=cfg.latent_dim,
         hidden_dim=args.aux_hidden,
         sample_rate=cfg.sample_rate,
+        frame_rate=cfg.frame_rate,
         offsets_50hz=offsets,
         temperature=args.cpc_temp,
         neg_mode=args.cpc_neg_mode,
@@ -264,6 +290,8 @@ def main() -> None:
         alpha_max=args.vtlp_max,
         freq_mask_max=args.freq_mask_max,
         use_noise_gamma=args.use_noise_gamma,
+        ctr_weight=args.cpc_ctr_weight,
+        fut_weight=args.cpc_fut_weight,
     ).to(device)
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -281,10 +309,22 @@ def main() -> None:
             print(f"[{args.run_name}] Resumed from {args.resume} at step {start_step}", flush=True)
     elif args.init_checkpoint and Path(args.init_checkpoint).exists():
         init_ckpt = torch.load(args.init_checkpoint, map_location="cpu", weights_only=False)
-        model.load_state_dict(init_ckpt["model"], strict=not args.speaker_branch)
+        cur_sd = model.state_dict()
+        matched_sd = {}
+        skipped_keys = []
+        for k, v in init_ckpt["model"].items():
+            if k in cur_sd and cur_sd[k].shape == v.shape:
+                matched_sd[k] = v
+            else:
+                skipped_keys.append(k)
+        model.load_state_dict(matched_sd, strict=False)
         disc.load_state_dict(init_ckpt["disc"])
         if is_main:
-            print(f"[{args.run_name}] Loaded shared init from {args.init_checkpoint}", flush=True)
+            print(
+                f"[{args.run_name}] Loaded shared init from {args.init_checkpoint} "
+                f"(matched={len(matched_sd)}/{len(cur_sd)} tensors, skipped={skipped_keys})",
+                flush=True,
+            )
 
     ema_model = copy.deepcopy(model).eval() if is_main else None
     if ema_model is not None:
@@ -344,10 +384,12 @@ def main() -> None:
     loader_iter = iter(loader)
 
     global_bs = args.batch_size * args.grad_accum * world_size
+    ds_k_eff = model.downsample.conv.kernel_size[0] if getattr(model, "downsample", None) is not None else 1
     if is_main:
         print(
-            f"[{args.run_name}] DDP world={world_size} model={count_params(model)/1e6:.2f}M "
-            f"disc={count_params(disc)/1e6:.2f}M aux={count_params(aux_mod)/1e3:.1f}K "
+            f"[{args.run_name}] DDP world={world_size} rate={cfg.frame_rate:g}Hz(K={ds_k_eff},S={model.downsample_stride}) "
+            f"model={count_params(model)/1e6:.2f}M disc={count_params(disc)/1e6:.2f}M "
+            f"aux={count_params(aux_mod)/1e3:.1f}K(gk={aux_mod.g_mel_kernel},ctr_ex={aux_mod.ctr_exclude_radius}) "
             f"steps={args.steps} bs={args.batch_size}x{args.grad_accum}x{world_size}={global_bs} "
             f"offsets={offsets} vtlp=[{args.vtlp_min},{args.vtlp_max}] lam={args.lambda_cpc50} "
             f"compile={args.compile} bf16={args.bf16}",
@@ -366,6 +408,8 @@ def main() -> None:
         payload = {
             "step": step_num,
             "model_size": args.model_size,
+            "frame_rate": cfg.frame_rate,
+            "downsample_kernel_size": ds_k_eff,
             "mode": "riviere_mel_v2_ddp",
             "model": model.state_dict(),
             "ema_model": ema_model.state_dict(),
@@ -384,10 +428,13 @@ def main() -> None:
             slim = {
                 "step": step_num,
                 "model_size": args.model_size,
+                "frame_rate": cfg.frame_rate,
+                "downsample_kernel_size": ds_k_eff,
                 "mode": "riviere_mel_v2_ddp",
                 "model": model.state_dict(),
                 "ema_model": ema_model.state_dict(),
                 "metrics": metrics,
+                "args": vars(args),
             }
             tmp_b = ckpt_dir / "best_abx.pt.tmp"
             torch.save(slim, tmp_b)
@@ -396,9 +443,12 @@ def main() -> None:
             slim = {
                 "step": step_num,
                 "model_size": args.model_size,
+                "frame_rate": cfg.frame_rate,
+                "downsample_kernel_size": ds_k_eff,
                 "mode": "riviere_mel_v2_ddp",
                 "ema_model": ema_model.state_dict(),
                 "metrics": metrics,
+                "args": vars(args),
             }
             torch.save(slim, ckpt_dir / f"ema_step_{step_num}.pt")
 
