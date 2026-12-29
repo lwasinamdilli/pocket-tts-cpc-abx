@@ -464,7 +464,13 @@ def main():
     device = torch.device(args.device)
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     model_size = ckpt.get("model_size", args.model_size)
-    cfg = MimiVAEConfig.pocket() if model_size == "pocket" else MimiVAEConfig.calm_speech()
+    frame_rate = float(ckpt.get("frame_rate", 12.5))
+    ds_k = ckpt.get("downsample_kernel_size", None)
+    cfg = (
+        MimiVAEConfig.pocket(frame_rate=frame_rate, downsample_kernel_size=ds_k)
+        if model_size == "pocket"
+        else MimiVAEConfig.calm_speech(frame_rate=frame_rate, downsample_kernel_size=ds_k)
+    )
     model = PocketMimiVAE(cfg).to(device)
     state_key = "ema_model" if (args.use_ema and "ema_model" in ckpt) else "model"
     model.load_state_dict(ckpt[state_key])

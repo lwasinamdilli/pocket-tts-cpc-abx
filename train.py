@@ -425,6 +425,8 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # Model & data
     p.add_argument("--model-size", type=str, default="pocket", choices=["pocket", "calm"])
+    p.add_argument("--frame-rate", type=float, default=12.5, help="Codec latent frame rate in Hz (12.5, 25.0, 50.0)")
+    p.add_argument("--downsample-kernel", type=int, default=0, help="Explicit encoder downsample kernel size (0 = default 2*stride)")
     p.add_argument("--speaker-branch", action="store_true", help="Separate clip-level speaker summary feeding decoder")
     p.add_argument("--crop-sec", type=float, default=4.0)
     p.add_argument("--batch-size", type=int, default=8)
@@ -554,19 +556,33 @@ def main():
 
     # Build model & discriminator with shared initial weights
     set_seed(args.seed)
+    ds_k = args.downsample_kernel if args.downsample_kernel > 0 else None
     cfg = (
-        MimiVAEConfig.pocket(use_speaker_branch=args.speaker_branch)
+        MimiVAEConfig.pocket(
+            use_speaker_branch=args.speaker_branch,
+            frame_rate=args.frame_rate,
+            downsample_kernel_size=ds_k,
+        )
         if args.model_size == "pocket"
-        else MimiVAEConfig.calm_speech(use_speaker_branch=args.speaker_branch)
+        else MimiVAEConfig.calm_speech(
+            use_speaker_branch=args.speaker_branch,
+            frame_rate=args.frame_rate,
+            downsample_kernel_size=ds_k,
+        )
     )
     model = PocketMimiVAE(cfg).to(device)
     disc = MultiScaleSTFTDiscriminator().to(device)
 
     if args.init_checkpoint and Path(args.init_checkpoint).exists():
         init_ckpt = torch.load(args.init_checkpoint, map_location="cpu", weights_only=False)
-        missing, unexpected = model.load_state_dict(init_ckpt["model"], strict=not args.speaker_branch)
+        cur_sd = model.state_dict()
+        matched = {
+            k: v for k, v in init_ckpt["model"].items() if k in cur_sd and cur_sd[k].shape == v.shape
+        }
+        skipped = [k for k in cur_sd if k not in matched]
+        model.load_state_dict(matched, strict=False)
         disc.load_state_dict(init_ckpt["disc"])
-        extra_msg = f" (new speaker_branch params: {len(missing)})" if missing else ""
+        extra_msg = f" (skipped shape-changed/new params: {skipped})" if skipped else ""
         print(f"[{run_name}] Loaded shared init from {args.init_checkpoint}{extra_msg}", flush=True)
     else:
         print(f"[{run_name}] Using fresh seeded init (seed={args.seed})", flush=True)
@@ -793,6 +809,7 @@ def main():
             latent_dim=cfg.latent_dim,
             hidden_dim=args.aux_hidden,
             sample_rate=cfg.sample_rate,
+            frame_rate=cfg.frame_rate,
             offsets_50hz=offsets_v2,
             temperature=args.cpc_temp,
             neg_mode=args.cpc_neg_mode,
@@ -934,6 +951,8 @@ def main():
         payload = {
             "step": step_num,
             "model_size": args.model_size,
+            "frame_rate": cfg.frame_rate,
+            "downsample_kernel_size": cfg.downsample_kernel_size,
             "mode": args.mode,
             "model": model.state_dict(),
             "ema_model": ema_model.state_dict(),

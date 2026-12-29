@@ -2537,6 +2537,8 @@ class RiviereMelV2CPCLoss(nn.Module):
         latent_dim: int = 32,
         hidden_dim: int = 128,
         sample_rate: int = 24000,
+        frame_rate: float = 12.5,
+        g_mel_kernel: int | None = None,
         offsets_50hz: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8),
         temperature: float = 0.1,
         exclude_radius: int = 2,
@@ -2552,6 +2554,18 @@ class RiviereMelV2CPCLoss(nn.Module):
         super().__init__()
         assert neg_mode in ("same", "mixed"), f"Unsupported neg_mode: {neg_mode}"
         assert n_vtlp_views in (1, 2), f"Unsupported n_vtlp_views: {n_vtlp_views}"
+        sub_f = 50.0 / float(frame_rate)
+        assert abs(sub_f - round(sub_f)) < 1e-6 and int(round(sub_f)) >= 1, (
+            f"50 Hz mel grid must be an integer multiple of frame_rate={frame_rate}"
+        )
+        self.frame_rate = float(frame_rate)
+        self.sub = int(round(sub_f))  # 4 @ 12.5Hz, 2 @ 25Hz, 1 @ 50Hz
+        if g_mel_kernel is None:
+            self.g_mel_kernel = 3 if self.sub >= 4 else (2 if self.sub == 2 else 1)
+        else:
+            self.g_mel_kernel = int(g_mel_kernel)
+        # Physical-time +-40ms neighbor exclusion for l_ctr (0 @ 12.5Hz, 1 @ 25Hz, 2 @ 50Hz)
+        self.ctr_exclude_radius = 0 if self.frame_rate <= 12.5 else max(1, int(round(0.040 * self.frame_rate)))
         self.offsets = offsets_50hz
         self.temperature = temperature
         self.exclude_radius = exclude_radius
@@ -2563,8 +2577,8 @@ class RiviereMelV2CPCLoss(nn.Module):
         self.ctr_weight = ctr_weight
         self.fut_weight = fut_weight
         self.mel = _VTLPLogMel50Hz(sample_rate=sample_rate, n_mels=80, freq_mask_max=freq_mask_max)
-        # Right-looking 3-frame conv (output s sees ONLY [s, s+1, s+2] -> 0.000 backward leak!)
-        self.conv_in = nn.Conv1d(80, hidden_dim, kernel_size=3)
+        # Right-looking conv (output s sees ONLY [s .. s+gk-1] -> 0.000 backward leak!)
+        self.conv_in = nn.Conv1d(80, hidden_dim, kernel_size=self.g_mel_kernel)
         self.ln1 = nn.LayerNorm(hidden_dim)
         self.fc2 = nn.Linear(hidden_dim, hidden_dim)
         self.ln2 = nn.LayerNorm(hidden_dim)
@@ -2581,8 +2595,10 @@ class RiviereMelV2CPCLoss(nn.Module):
         return loss
 
     def _encode_mel(self, lm50: torch.Tensor) -> torch.Tensor:
-        # lm50: [B, T50, 80] -> right-pad 2 frames so conv_in output[s] depends ONLY on [s, s+1, s+2]
-        x = F.pad(lm50.transpose(1, 2), (0, 2), mode="replicate")  # [B, 80, T50+2]
+        # lm50: [B, T50, 80] -> right-pad (gk-1) frames so conv_in output[s] depends ONLY on [s .. s+gk-1]
+        x = lm50.transpose(1, 2)
+        if self.g_mel_kernel > 1:
+            x = F.pad(x, (0, self.g_mel_kernel - 1), mode="replicate")
         h = self.conv_in(x).transpose(1, 2)  # [B, T50, H]
         h = F.gelu(self.ln1(h))
         h = h + F.gelu(self.ln2(self.fc2(h)))
@@ -2593,33 +2609,41 @@ class RiviereMelV2CPCLoss(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         B, Q, D = mu_q.shape
         device = mu_q.device
+        sub = self.sub
 
-        z50_raw = self._encode_mel(lm50)  # [B, 4*T, D]
+        z50_raw = self._encode_mel(lm50)  # [B, sub*T, D]
         z50 = _clip_cmvn(z50_raw)
-        # Strictly-causal centered 80 ms anchor: sub-frames 0 & 1 cover [4t,4t+1,4t+2] & [4t+1,4t+2,4t+3]
-        z12_det = _clip_cmvn(z50_raw.detach().reshape(B, T, 4, D)[:, :, 0:2, :].mean(dim=2))
+        # Strictly-causal centered anchor covering token t's exact [sub*t .. sub*t+sub-1] window:
+        # 12.5Hz (sub=4, gk=3) -> subframes 0..1; 25Hz (sub=2, gk=2) -> subframe 0; 50Hz (sub=1, gk=1) -> subframe 0
+        n_valid_sub = max(1, sub - self.g_mel_kernel + 1)
+        z_anc_det = _clip_cmvn(z50_raw.detach().reshape(B, T, sub, D)[:, :, :n_valid_sub, :].mean(dim=2))
 
-        t50 = F.normalize(z50[:, 4:, :], dim=-1)  # [B, C50, D]
-        t12 = F.normalize(z12_det[:, 1:, :], dim=-1)  # [B, C12, D] (detached!)
+        t50 = F.normalize(z50[:, sub:, :], dim=-1)  # [B, C50, D]
+        t_anc = F.normalize(z_anc_det[:, 1:, :], dim=-1)  # [B, C_anc, D] (detached!)
         C50 = t50.shape[1]
-        C12 = t12.shape[1]
+        C_anc = t_anc.shape[1]
 
-        t_idx = torch.arange(1, 1 + Q, device=device)  # [Q] = 1..T-4
+        t_idx = torch.arange(1, 1 + Q, device=device)  # [Q]
         metrics: dict[str, float] = {}
 
         if self.neg_mode == "same":
-            logits0 = (q0 @ t12.transpose(1, 2)) / self.temperature
+            logits0 = (q0 @ t_anc.transpose(1, 2)) / self.temperature
+            if self.ctr_exclude_radius > 0:
+                q_pos0 = torch.arange(Q, device=device)[:, None]
+                c_pos0 = torch.arange(C_anc, device=device)[None, :]
+                d0 = (c_pos0 - q_pos0).abs()
+                logits0 = logits0.masked_fill(((d0 > 0) & (d0 <= self.ctr_exclude_radius)).unsqueeze(0), -1e4)
             labels0 = torch.arange(Q, device=device).repeat(B)
-            l_ctr = F.cross_entropy(logits0.reshape(B * Q, C12), labels0)
+            l_ctr = F.cross_entropy(logits0.reshape(B * Q, C_anc), labels0)
             with torch.no_grad():
-                acc_ctr = (logits0.reshape(B * Q, C12).argmax(dim=-1) == labels0).float().mean().item()
+                acc_ctr = (logits0.reshape(B * Q, C_anc).argmax(dim=-1) == labels0).float().mean().item()
 
             c_idx = torch.arange(C50, device=device)[None, :]
             t50_t = t50.transpose(1, 2)
             fut_losses = []
             for qk, k in zip(qk_list, self.offsets):
                 logits_k = (qk @ t50_t) / self.temperature
-                pos = 4 * t_idx + k - 1
+                pos = sub * t_idx + k - 1
                 dist = (c_idx - pos[:, None]).abs()
                 logits_k = logits_k.masked_fill(((dist > 0) & (dist <= self.exclude_radius)).unsqueeze(0), -1e4)
                 fl = logits_k.reshape(B * Q, C50)
@@ -2631,11 +2655,17 @@ class RiviereMelV2CPCLoss(nn.Module):
         else:
             # Mixed negatives: same-clip + cross-speaker batch negatives (VTLP blocks speaker shortcut!)
             q0_flat = q0.reshape(B * Q, D)
-            t12_flat = t12.reshape(B * C12, D)
-            logits0 = (q0_flat @ t12_flat.T) / self.temperature  # [B*Q, B*C12]
+            t_anc_flat = t_anc.reshape(B * C_anc, D)
+            logits0 = (q0_flat @ t_anc_flat.T) / self.temperature  # [B*Q, B*C_anc]
             b_q = torch.arange(B, device=device).repeat_interleave(Q)
             q_local = torch.arange(Q, device=device).repeat(B)
-            labels0 = b_q * C12 + q_local
+            labels0 = b_q * C_anc + q_local
+            if self.ctr_exclude_radius > 0:
+                b_a = torch.arange(B, device=device).repeat_interleave(C_anc)
+                a_local = torch.arange(C_anc, device=device).repeat(B)
+                d0 = (a_local[None, :] - q_local[:, None]).abs()
+                excl0 = (b_q[:, None] == b_a[None, :]) & (d0 > 0) & (d0 <= self.ctr_exclude_radius)
+                logits0 = logits0.masked_fill(excl0, -1e4)
             l_ctr = F.cross_entropy(logits0, labels0)
             with torch.no_grad():
                 acc_ctr = (logits0.argmax(dim=-1) == labels0).float().mean().item()
@@ -2649,7 +2679,7 @@ class RiviereMelV2CPCLoss(nn.Module):
             for qk, k in zip(qk_list, self.offsets):
                 qk_flat = qk.reshape(B * Q, D)
                 logits_k = (qk_flat @ t50_flat.T) / self.temperature  # [B*Q, B*C50]
-                pos_local = (4 * t_idx + k - 1).repeat(B)  # [B*Q]
+                pos_local = (sub * t_idx + k - 1).repeat(B)  # [B*Q]
                 fy = b_q * C50 + pos_local
                 dist = (c_local[None, :] - pos_local[:, None]).abs()
                 excl = same_clip_mat & (dist > 0) & (dist <= self.exclude_radius)
@@ -2673,9 +2703,9 @@ class RiviereMelV2CPCLoss(nn.Module):
         _, T, _ = mu.shape
         spec_mag, target_t = self.mel.stft_mag(wav_24k)
 
-        # Reserve enough tail frames so max offset + 2-frame right-looking conv stays in bounds
-        tail_frames = 2 if max(self.offsets) <= 5 else 3
-        t_end = T - tail_frames
+        # Reserve enough tail frames so max offset + right-looking conv stay strictly in bounds
+        max_t = (self.sub * (T - 1) - max(self.offsets) - self.g_mel_kernel + 1) // self.sub
+        t_end = min(T - 1, max_t + 1)
         mu_q = mu[:, 1:t_end, :].float()
         q0 = F.normalize(mu_q, dim=-1)
         qk_list = [F.normalize(mu_q + head(mu_q), dim=-1) for head in self.delta_heads]

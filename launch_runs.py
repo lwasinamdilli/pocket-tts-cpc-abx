@@ -73,12 +73,13 @@ def main():
             "exp13-pure-cpc-20k",
             "exp14-optionA-cpc",
             "exp16-audio-only-dense",
+            "exp17-rate-25hz",
         ],
         help=(
-            "3run..exp14-optionA-cpc: previous grids. "
-            "exp16-audio-only-dense: Audit §5.1 4-run controlled audio-only ablation on plain "
-            "20.58M Pocket TTS (Control Option A, Low-Ctr w_ctr=0.05, Dense 3-Slot Phase Head, "
-            "and Dense Pairwise Cosine Distance Matching)."
+            "3run..exp16-audio-only-dense: previous grids. "
+            "exp17-rate-25hz: Native 25 Hz vs 12.5 Hz matched audio-only pure neural CPC "
+            "holding downsample kernel=32 fixed (12.5Hz ctrl, 25Hz K=32 lam=1.5, "
+            "25Hz K=32 lam=2.5, 25Hz K=16 native)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -124,7 +125,91 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp16-audio-only-dense":
+    if args.grid == "exp17-rate-25hz":
+        common_rate = [
+            "--mode",
+            "riviere_mel_v2",
+            "--aux-hidden",
+            "256",
+            "--aux-lr-mult",
+            "2.0",
+            "--cpc-offsets",
+            "2,3,4,5",
+            "--vtlp-min",
+            "0.85",
+            "--vtlp-max",
+            "1.18",
+            "--freq-mask-max",
+            "6",
+            "--no-noise-gamma",
+            "--cpc-neg-mode",
+            "same",
+            "--vtlp-views",
+            "1",
+            "--cpc-ctr-weight",
+            "0.30",
+            "--cpc-fut-weight",
+            "0.70",
+            "--cpc-start-step",
+            "200",
+            "--cpc-ramp-end",
+            "1000",
+        ]
+        jobs = [
+            {
+                "name": "exp17_12hz_ctrl",
+                "gpu": 0,
+                "extra": [
+                    "--frame-rate",
+                    "12.5",
+                    "--downsample-kernel",
+                    "32",
+                    "--lambda-cpc50",
+                    "1.5",
+                    *common_rate,
+                ],
+            },
+            {
+                "name": "exp17_25hz_k32",
+                "gpu": 0,
+                "extra": [
+                    "--frame-rate",
+                    "25.0",
+                    "--downsample-kernel",
+                    "32",
+                    "--lambda-cpc50",
+                    "1.5",
+                    *common_rate,
+                ],
+            },
+            {
+                "name": "exp17_25hz_k32_lam25",
+                "gpu": 1,
+                "extra": [
+                    "--frame-rate",
+                    "25.0",
+                    "--downsample-kernel",
+                    "32",
+                    "--lambda-cpc50",
+                    "2.5",
+                    *common_rate,
+                ],
+            },
+            {
+                "name": "exp17_25hz_k16_native",
+                "gpu": 1,
+                "extra": [
+                    "--frame-rate",
+                    "25.0",
+                    "--downsample-kernel",
+                    "16",
+                    "--lambda-cpc50",
+                    "1.5",
+                    *common_rate,
+                ],
+            },
+        ]
+    elif args.grid == "exp16-audio-only-dense":
         common_optA = [
             "--lambda-cpc50",
             "1.5",

@@ -31,6 +31,7 @@ Every experiment uses the **exact same Pocket TTS 20.58M Mimi VAE**, **same rand
 | **Exp 14 (Option A Gate Check, 6k)** | **VTLP-Invariant Pure Neural CPC (`RiviereMelV2CPCLoss`, `59.1K` params, plain Pocket TTS `20.58M`)** | **`24.77%`** *(6k; beat Exp 13's `25.07%` @ 6k!)* | `21.84%` | **`0.765 / 0.836`** (`Mel 0.345`, **gap `2.93%`**; `+SpkBranch` **gap `2.55%`**!) | **CRUSHED THE SPEAKER GAP BELOW 300M WAVLM-LARGE!** VTLP formant-warped future targets cut the speaker gap nearly in half (**`4.51% → 2.55%–2.93%`**, beating 300M WavLM-6k's `3.29%`!) on **plain unmodified Pocket TTS (`20.58M`)** with zero MFCCs, zero clusters, zero speaker IDs, and zero teacher. Same-clip negatives beat mixed cross-speaker negatives by `1.6–2.8 pts` (`24.77%` vs `26.37%–27.52%`), while `k=6..8` (`2%` acc) slightly slowed within-ABX (`21.84%` vs `20.56%`). |
 | **Exp 15 (Stopped @ 44.7k — Best @ 40k, 2× A100 DDP)** | **Scaled Option A Pure Neural CPC (`20.58M` plain Pocket TTS, `bs=64` DDP, streaming 45.5k hrs)** *(MLS-Eng + LibriSpeech-960h + 24 kHz LibriTTS-R)* | **`20.48%`** *(40k; `2,844h` seen!)* | **`18.37%`** *(LL `19.48%`; **`10.95%` @ stride-4 50 Hz!!**)* | **`0.837 / 0.875`** (`Mel 0.337`, `SI-SNR -2.11`, **gap `2.11%`**!) | **NEW ALL-TIME TEACHER-FREE RECORD (`20.48%` across, `2.11%` speaker gap — beating undistilled 8-layer Mimi `23.3%` @ 4M steps & 300M WavLM's `3.29%` gap)!** Independent audit revealed frozen Exp 15 filters **ALREADY hit `10.95%` Libri-Light within-ABX at stride-4 50 Hz** (vs public Mimi `9.39%` @ 12.5 Hz) — proving the `10.95% → 19.48%` jump is sub-80 ms aliasing (`53.2%` of phones `< 80 ms`) + `59.6%` same-phone repulsion in `l_ctr`! |
 | **Exp 16 (Audio-Only Dense Audit Tests, 10k)** | **Matched Control (`exp16_ctrl_optA`)** beat Low-Ctr (`w_ctr=0.05`), Dense 3-Slot Head, & Dense Distance Match *(plain `20.58M` Pocket TTS, 100h)* | **`23.16%`** *(Control @ 10k!)* · `23.75%` *(Slots)* · `24.85%` *(Low-Ctr)* · `31.45%` *(Dist)* | **`20.16%`** | **`0.803 / 0.862`** (`Mel 0.331`, `gap 3.00%`) | **CONTROL BEAT ALL 3 AUDIO-ONLY DENSE FIXES CLEANLY!** Cutting `l_ctr` 9× triggered right-edge collapse (`41.3% → 53.7%` energy in last 20 ms) and bounced ABX up (`21.08% → 22.07%`); Dense 3-Slot Head & Dense Distance Match pulled `26.6%–41.8%` of `downsample` energy into the *previous* 80 ms frame, blurring boundaries (`+0.7` to `+7.4` pts worse). Confirms Option A Control is already near-optimal for single-stage audio-only CPC at 12.5 Hz. |
+| **Exp 17 (Running — Native 25 Hz vs 12.5 Hz, 10k)** | **Native `25 Hz` Pure Neural VTLP-CPC** *(fixed `K=32`, `λ=1.5` & `2.5`, plus `K=16` control vs matched `12.5 Hz` control, 100% audio-only)* | *Running (0 → 10k)* | *Running* | *Running* | Controlled native `25 Hz` (`40 ms`) vs `12.5 Hz` (`80 ms`) experiment following `rate_notes.md`: fixed encoder `downsample` `K=32` (identical encoder init weights!), exact physical-time `50/Hz` CPC (`gk=2`, `±40 ms` exclusion, `0.000e+00` leak). |
 
 ---
 
@@ -369,6 +370,19 @@ All 4 runs started from identical `init_codec_s42.pt` on **plain unmodified `20.
 2. **Test #1 (`exp16_low_ctr`) confirmed why `l_ctr` is essential:** Cutting `l_ctr` 9× pushed `53.7%` of `downsample`'s kernel weight onto the rightmost 20 ms edge (starving the first 60 ms to `[8.1%, 9.7%, 11.6%]`), boosting `k2` (`37.8%` vs `31.1%`) and `STOI` (`0.821`), but causing ABX to bounce *back up* (`21.08% → 22.07%`).
 3. **Tests #2 & #3 (`dense_slots`, `dense_dist`) pulled energy backward into the *previous* 80 ms frame (`26.6%` and `41.8%` in `past80ms` vs Control's `18.9%`)** to match earlier dense slots, smoothing/blurring phoneme boundaries (`+0.70` and `+7.42` pts worse within-ABX).
 4. **Takeaway:** Breaking well below `~18%` within-ABX at native 12.5 Hz now clearly requires either **(a) 4-slot 50 Hz Phone/Char Cosine-CTC** using transcripts already present in our streamed Parquet datasets (Audit §5.2, still zero pretrained teacher), or **(b) a 2-stage self-trained bidirectional teacher** bootstrapped from Exp 15's `10.95%` 50 Hz features (still 100% audio-only & zero external pretrained model).
+
+---
+
+### Experiment 17 (Running — 10,000 Steps) — Native `25 Hz` vs. `12.5 Hz` Pure Neural VTLP-CPC (Audio-Only)
+
+Following the rate audit (`rate_notes.md`: frozen Exp 15 hit `13.07%` Libri-Light within on `25 Hz` and `10.944%` repeated on `50 Hz`, matching fresh `50 Hz` `10.946%` at half the sequence length), Exp 17 trains native `25 Hz` codecs from scratch against a matched `12.5 Hz` control (`train-clean-100`, `bs=16`, 10k steps, evals @ `2k, 5k, 8k, 10k`, zero teacher, zero transcripts, zero MFCCs, W&B group `exp17_rate_25hz`):
+
+| Run | GPU | Rate / `downsample (K, S)` | `g_mel` Kernel / `l_ctr` Excl. | `λ_cpc` | Live W&B Run |
+| --- | :---: | :---: | :---: | :---: | --- |
+| `exp17_12hz_ctrl` | 0 | `12.5 Hz` / `(32, 16)` | `3` (60 ms) / `0` | `1.5` | [s5i9c7xb](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/s5i9c7xb) |
+| `exp17_25hz_k32` | 0 | **`25.0 Hz`** / `(32, 8)` | `2` (40 ms) / `±1` (±40 ms) | `1.5` | [cd7at6jr](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/cd7at6jr) |
+| `exp17_25hz_k32_lam25` | 1 | **`25.0 Hz`** / `(32, 8)` | `2` (40 ms) / `±1` (±40 ms) | **`2.5`** | [44or12fj](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/44or12fj) |
+| `exp17_25hz_k16_native` | 1 | **`25.0 Hz`** / `(16, 8)` | `2` (40 ms) / `±1` (±40 ms) | `1.5` | [l5kp9ct8](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/l5kp9ct8) |
 
 ---
 

@@ -444,16 +444,42 @@ class MimiVAEConfig:
     logvar_max: float = 4.0
     # Optional clip-level speaker summary branch on decoder (Fix #2)
     use_speaker_branch: bool = False
+    # Optional explicit encoder downsample kernel size (None -> default 2 * stride; set 32 to hold fixed across rates)
+    downsample_kernel_size: int | None = None
 
     @classmethod
-    def pocket(cls, use_speaker_branch: bool = False) -> "MimiVAEConfig":
-        """Exact Pocket TTS 20M tokenizer (pocket_tts/config/english.yaml)."""
-        return cls(ratios=(6, 5, 4), num_layers=2, context=250, use_speaker_branch=use_speaker_branch)
+    def pocket(
+        cls,
+        use_speaker_branch: bool = False,
+        frame_rate: float = 12.5,
+        downsample_kernel_size: int | None = None,
+    ) -> "MimiVAEConfig":
+        """Exact Pocket TTS 20M tokenizer (pocket_tts/config/english.yaml), configurable frame rate."""
+        return cls(
+            ratios=(6, 5, 4),
+            num_layers=2,
+            context=250,
+            frame_rate=frame_rate,
+            use_speaker_branch=use_speaker_branch,
+            downsample_kernel_size=downsample_kernel_size,
+        )
 
     @classmethod
-    def calm_speech(cls, use_speaker_branch: bool = False) -> "MimiVAEConfig":
+    def calm_speech(
+        cls,
+        use_speaker_branch: bool = False,
+        frame_rate: float = 12.5,
+        downsample_kernel_size: int | None = None,
+    ) -> "MimiVAEConfig":
         """Larger CALM speech continuation VAE (CALM Table 13)."""
-        return cls(ratios=(8, 6, 5, 4), num_layers=8, context=250, use_speaker_branch=use_speaker_branch)
+        return cls(
+            ratios=(8, 6, 5, 4),
+            num_layers=8,
+            context=250,
+            frame_rate=frame_rate,
+            use_speaker_branch=use_speaker_branch,
+            downsample_kernel_size=downsample_kernel_size,
+        )
 
 
 class PocketMimiVAE(nn.Module):
@@ -539,10 +565,15 @@ class PocketMimiVAE(nn.Module):
 
         if self.downsample_stride > 1:
             # Output 2 * latent_dim = [mu, logvar] directly in the causal downsample conv
+            ds_kernel = (
+                c.downsample_kernel_size
+                if c.downsample_kernel_size is not None
+                else 2 * self.downsample_stride
+            )
             self.downsample = CausalConv1d(
                 c.dimension,
                 2 * c.latent_dim,
-                kernel_size=2 * self.downsample_stride,
+                kernel_size=ds_kernel,
                 stride=self.downsample_stride,
                 bias=False,
                 pad_mode="replicate",
