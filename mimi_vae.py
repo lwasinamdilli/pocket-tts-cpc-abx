@@ -453,12 +453,15 @@ class MimiVAEConfig:
         use_speaker_branch: bool = False,
         frame_rate: float = 12.5,
         downsample_kernel_size: int | None = None,
+        latent_dim: int = 32,
+        context: int = 250,
     ) -> "MimiVAEConfig":
-        """Exact Pocket TTS 20M tokenizer (pocket_tts/config/english.yaml), configurable frame rate."""
+        """Exact Pocket TTS 20M tokenizer (pocket_tts/config/english.yaml), configurable rate/dim/context."""
         return cls(
             ratios=(6, 5, 4),
             num_layers=2,
-            context=250,
+            context=context,
+            latent_dim=latent_dim,
             frame_rate=frame_rate,
             use_speaker_branch=use_speaker_branch,
             downsample_kernel_size=downsample_kernel_size,
@@ -470,12 +473,15 @@ class MimiVAEConfig:
         use_speaker_branch: bool = False,
         frame_rate: float = 12.5,
         downsample_kernel_size: int | None = None,
+        latent_dim: int = 32,
+        context: int = 250,
     ) -> "MimiVAEConfig":
         """Larger CALM speech continuation VAE (CALM Table 13)."""
         return cls(
             ratios=(8, 6, 5, 4),
             num_layers=8,
-            context=250,
+            context=context,
+            latent_dim=latent_dim,
             frame_rate=frame_rate,
             use_speaker_branch=use_speaker_branch,
             downsample_kernel_size=downsample_kernel_size,

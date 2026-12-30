@@ -466,10 +466,12 @@ def main():
     model_size = ckpt.get("model_size", args.model_size)
     frame_rate = float(ckpt.get("frame_rate", 12.5))
     ds_k = ckpt.get("downsample_kernel_size", None)
+    latent_dim = int(ckpt.get("latent_dim", ckpt.get("args", {}).get("latent_dim", 32)))
+    context = int(ckpt.get("context", ckpt.get("args", {}).get("context", 250)))
     cfg = (
-        MimiVAEConfig.pocket(frame_rate=frame_rate, downsample_kernel_size=ds_k)
+        MimiVAEConfig.pocket(frame_rate=frame_rate, downsample_kernel_size=ds_k, latent_dim=latent_dim, context=context)
         if model_size == "pocket"
-        else MimiVAEConfig.calm_speech(frame_rate=frame_rate, downsample_kernel_size=ds_k)
+        else MimiVAEConfig.calm_speech(frame_rate=frame_rate, downsample_kernel_size=ds_k, latent_dim=latent_dim, context=context)
     )
     model = PocketMimiVAE(cfg).to(device)
     state_key = "ema_model" if (args.use_ema and "ema_model" in ckpt) else "model"

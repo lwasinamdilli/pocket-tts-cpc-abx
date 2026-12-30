@@ -74,12 +74,12 @@ def main():
             "exp14-optionA-cpc",
             "exp16-audio-only-dense",
             "exp17-rate-25hz",
+            "exp19-universal",
         ],
         help=(
-            "3run..exp16-audio-only-dense: previous grids. "
-            "exp17-rate-25hz: Native 25 Hz vs 12.5 Hz matched audio-only pure neural CPC "
-            "holding downsample kernel=32 fixed (12.5Hz ctrl, 25Hz K=32 lam=1.5, "
-            "25Hz K=32 lam=2.5, 25Hz K=16 native)."
+            "3run..exp17-rate-25hz: previous grids. "
+            "exp19-universal: General-purpose audio tokenization (Music-only 32D, "
+            "Joint Speech+Music 32D current arch, Joint 64D short CPC, Joint 64D Multi-Timescale CPC)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -125,7 +125,114 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp17-rate-25hz":
+    if args.grid == "exp19-universal":
+        common_19 = [
+            "--frame-rate",
+            "25.0",
+            "--downsample-kernel",
+            "16",
+            "--lambda-cpc50",
+            "2.5",
+            "--aux-hidden",
+            "256",
+            "--aux-lr-mult",
+            "2.0",
+            "--cpc-offsets",
+            "2,3,4,5",
+            "--cpc-aug-mode",
+            "pitch_safe",
+            "--freq-mask-max",
+            "4",
+            "--no-noise-gamma",
+            "--cpc-neg-mode",
+            "same",
+            "--vtlp-views",
+            "1",
+            "--cpc-ctr-weight",
+            "0.30",
+            "--cpc-fut-weight",
+            "0.70",
+            "--cpc-start-step",
+            "200",
+            "--cpc-ramp-end",
+            "1000",
+            "--eval-music",
+        ]
+        jobs = [
+            {
+                "name": "exp19b_music_only_32d",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--latent-dim",
+                    "32",
+                    "--context",
+                    "250",
+                    "--crop-sec",
+                    "4.0",
+                    "--music-ratio",
+                    "1.0",
+                    *common_19,
+                ],
+            },
+            {
+                "name": "exp19c_joint_32d_curr",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--latent-dim",
+                    "32",
+                    "--context",
+                    "250",
+                    "--crop-sec",
+                    "4.0",
+                    "--music-ratio",
+                    "0.5",
+                    *common_19,
+                ],
+            },
+            {
+                "name": "exp19d_joint_64d_short",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--latent-dim",
+                    "64",
+                    "--context",
+                    "250",
+                    "--crop-sec",
+                    "4.0",
+                    "--music-ratio",
+                    "0.5",
+                    *common_19,
+                ],
+            },
+            {
+                "name": "exp19e_joint_64d_multiscale",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "multi_timescale_cpc",
+                    "--latent-dim",
+                    "64",
+                    "--context",
+                    "1000",
+                    "--crop-sec",
+                    "8.0",
+                    "--batch-size",
+                    "4",
+                    "--grad-accum",
+                    "2",
+                    "--music-ratio",
+                    "0.5",
+                    *common_19,
+                ],
+            },
+        ]
+    elif args.grid == "exp17-rate-25hz":
         common_rate = [
             "--mode",
             "riviere_mel_v2",

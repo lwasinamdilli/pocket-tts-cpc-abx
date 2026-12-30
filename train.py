@@ -46,6 +46,7 @@ from losses import (
     MuToHConv50CPCLoss,
     MultiScaleMelLoss,
     MultiScaleSTFTDiscriminator,
+    MultiTimescaleMelCPCLoss,
     RiviereChannelNormCPCLoss,
     RiviereMelCPCLoss,
     RiviereMelProtoCPCLoss,
@@ -60,6 +61,8 @@ from losses import (
     hinge_gen_loss,
 )
 from mimi_vae import MimiVAEConfig, PocketMimiVAE, count_params
+from eval_universal import evaluate_music_suite
+from music_data import DEFAULT_MUSIC_DIR, UniversalAudioCropDataset, load_heldout_music_clips
 from speech_rank import SpeechRankEMASelfLoss, SpeechRankLoss, SpeechRankXSpkLoss
 
 
@@ -301,6 +304,10 @@ def measure_encoder_grad_norms(
             assert isinstance(aux_module, RiviereMelV2CPCLoss)
             l_rm2, _ = aux_module.forward_with_metrics(mu, x_sub)
             aux_loss = args.lambda_cpc50 * l_rm2
+        elif mode == "multi_timescale_cpc":
+            assert isinstance(aux_module, MultiTimescaleMelCPCLoss)
+            l_ms, _ = aux_module.forward_with_metrics(mu, x_sub)
+            aux_loss = args.lambda_cpc50 * l_ms
         elif mode in ("riviere_mel_v2_slots", "riviere_mel_v2_dist"):
             assert isinstance(aux_module, nn.ModuleDict)
             l_rm2, _ = aux_module["cpc"].forward_with_metrics(mu, x_sub)
@@ -414,6 +421,7 @@ def build_argparser() -> argparse.ArgumentParser:
             "riviere_mel_v2",
             "riviere_mel_v2_slots",
             "riviere_mel_v2_dist",
+            "multi_timescale_cpc",
         ],
     )
     p.add_argument("--run-name", type=str, default=None)
@@ -427,8 +435,14 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--model-size", type=str, default="pocket", choices=["pocket", "calm"])
     p.add_argument("--frame-rate", type=float, default=12.5, help="Codec latent frame rate in Hz (12.5, 25.0, 50.0)")
     p.add_argument("--downsample-kernel", type=int, default=0, help="Explicit encoder downsample kernel size (0 = default 2*stride)")
+    p.add_argument("--latent-dim", type=int, default=32, help="Continuous Gaussian latent dimensionality (32 or 64)")
+    p.add_argument("--context", type=int, default=250, help="Causal Transformer sliding-window context in 200 Hz frames (250=1.25s, 1000=5.0s)")
     p.add_argument("--speaker-branch", action="store_true", help="Separate clip-level speaker summary feeding decoder")
     p.add_argument("--crop-sec", type=float, default=4.0)
+    p.add_argument("--music-ratio", type=float, default=0.0, help="Share of music crops (0.0=speech only, 0.5=50/50 joint, 1.0=music only)")
+    p.add_argument("--music-dir", type=str, default=DEFAULT_MUSIC_DIR, help="Root dir containing music/train and music/val Parquet shards")
+    p.add_argument("--eval-music", action="store_true", help="Also run held-out music recon + Pitch/Timbre/Chord/Rhythm ABX suite at every eval")
+    p.add_argument("--cpc-aug-mode", type=str, default="vtlp", choices=["vtlp", "pitch_safe"], help="Target mel augmentation mode")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=2, help="Micro-batch accumulation steps")
     p.add_argument("--num-workers", type=int, default=4)
@@ -562,12 +576,16 @@ def main():
             use_speaker_branch=args.speaker_branch,
             frame_rate=args.frame_rate,
             downsample_kernel_size=ds_k,
+            latent_dim=args.latent_dim,
+            context=args.context,
         )
         if args.model_size == "pocket"
         else MimiVAEConfig.calm_speech(
             use_speaker_branch=args.speaker_branch,
             frame_rate=args.frame_rate,
             downsample_kernel_size=ds_k,
+            latent_dim=args.latent_dim,
+            context=args.context,
         )
     )
     model = PocketMimiVAE(cfg).to(device)
@@ -820,6 +838,7 @@ def main():
             use_noise_gamma=not args.no_noise_gamma,
             ctr_weight=args.cpc_ctr_weight,
             fut_weight=args.cpc_fut_weight,
+            aug_mode=args.cpc_aug_mode,
         ).to(device)
         if args.mode == "riviere_mel_v2":
             aux_module = cpc_v2
@@ -832,6 +851,20 @@ def main():
             dense_mod = DenseDistanceMatchLoss(top_k_sim=16).to(device)
             aux_module = nn.ModuleDict({"cpc": cpc_v2, "dense": dense_mod})
             aux_params = list(cpc_v2.parameters())
+    elif args.mode == "multi_timescale_cpc":
+        set_seed(args.seed + 9919)
+        offsets_v2 = tuple(int(x) for x in args.cpc_offsets.split(",") if x.strip())
+        aux_module = MultiTimescaleMelCPCLoss(
+            latent_dim=cfg.latent_dim,
+            hidden_dim=args.aux_hidden,
+            sample_rate=cfg.sample_rate,
+            frame_rate=cfg.frame_rate,
+            short_offsets_50hz=offsets_v2,
+            temperature=args.cpc_temp,
+            aug_mode=args.cpc_aug_mode,
+            freq_mask_max=args.freq_mask_max,
+        ).to(device)
+        aux_params = list(aux_module.parameters())
 
     mel_fn = MultiScaleMelLoss(sample_rate=cfg.sample_rate).to(device)
 
@@ -852,14 +885,27 @@ def main():
         "rank_xspk", "cpc50_rank_xspk", "cpc50_rank_ema",
     )
     split_dir = Path(args.data_dir) / "LibriSpeech" / args.train_split
-    dataset = DeterministicCropDataset(
-        split_dir=split_dir,
-        crop_sec=args.crop_sec,
-        sample_rate=cfg.sample_rate,
-        total_samples=args.steps * args.batch_size * args.grad_accum,
-        seed=args.seed,
-        return_speaker=use_rank_mode,
-    )
+    if args.music_ratio > 0.0:
+        assert not use_rank_mode, "SpeechRank modes do not support music_ratio > 0"
+        dataset = UniversalAudioCropDataset(
+            speech_dir=split_dir,
+            music_dir=Path(args.music_dir) / "train",
+            music_ratio=args.music_ratio,
+            crop_sec=args.crop_sec,
+            sample_rate=cfg.sample_rate,
+            seed=args.seed,
+        )
+        data_desc = f"music_ratio={args.music_ratio:.2f}(speech={len(dataset.speech_files)},shards={len(dataset.music_shards)})"
+    else:
+        dataset = DeterministicCropDataset(
+            split_dir=split_dir,
+            crop_sec=args.crop_sec,
+            sample_rate=cfg.sample_rate,
+            total_samples=args.steps * args.batch_size * args.grad_accum,
+            seed=args.seed,
+            return_speaker=use_rank_mode,
+        )
+        data_desc = f"files={len(dataset.entries)}"
     loader = DataLoader(
         dataset,
         batch_size=args.batch_size,
@@ -871,20 +917,22 @@ def main():
     )
 
     print(
-        f"[{run_name}] mode={args.mode} device={device} model={count_params(model)/1e6:.2f}M "
+        f"[{run_name}] mode={args.mode} device={device} rate={cfg.frame_rate:g}Hz dim={cfg.latent_dim} ctx={cfg.context} "
+        f"aug={args.cpc_aug_mode} model={count_params(model)/1e6:.2f}M "
         f"disc={count_params(disc)/1e6:.2f}M aux={sum(p.numel() for p in aux_params)/1e3:.1f}K "
         f"steps={args.steps} bs={args.batch_size}x{args.grad_accum}={args.batch_size*args.grad_accum} "
-        f"crop={args.crop_sec}s files={len(dataset.entries)} bf16={args.bf16}",
+        f"crop={args.crop_sec}s {data_desc} bf16={args.bf16}",
         flush=True,
     )
 
     train_log_path = run_dir / "train.jsonl"
     eval_log_path = run_dir / "eval.jsonl"
     spk_scorer: SpeakerSimilarityScorer | None = None
+    cached_music_clips = None
     best_across_abx = float("inf")
 
     def run_eval_and_save(step_num: int) -> None:
-        nonlocal spk_scorer, best_across_abx
+        nonlocal spk_scorer, cached_music_clips, best_across_abx
         if args.skip_eval:
             return
         t0 = time.time()
@@ -905,18 +953,40 @@ def main():
         else:
             metrics, audio_samples = eval_out, []
 
+        music_samples = []
+        if args.eval_music:
+            if cached_music_clips is None:
+                cached_music_clips = load_heldout_music_clips(
+                    Path(args.music_dir) / "val", n_clips=60, clip_sec=6.0, sample_rate=cfg.sample_rate
+                )
+            music_metrics, music_samples = evaluate_music_suite(
+                ema_model,
+                device=device,
+                music_val_dir=Path(args.music_dir) / "val",
+                return_audio_samples=n_audio,
+                cached_music_clips=cached_music_clips,
+            )
+            metrics.update(music_metrics)
+
         metrics["step"] = step_num
         metrics["mode"] = args.mode
         metrics["run_name"] = run_name
         metrics["eval_sec"] = round(time.time() - t0, 1)
         with open(eval_log_path, "a") as fp:
             fp.write(json.dumps(metrics) + "\n")
+        music_str = ""
+        if args.eval_music:
+            music_str = (
+                f" | MUSIC Mel={metrics['music_mel_loss']:.3f} SNR={metrics['music_si_snr']:+.2f} "
+                f"Pitch2st(x)={metrics['music_pitch_2st_cross']:.1f}% Timb={metrics['music_timbre_1st']:.1f}% "
+                f"Chord(x)={metrics['music_chord_cross_inst']:.1f}% Rhy(x)={metrics['music_rhythm_period_cross_kit']:.1f}%"
+            )
         print(
             f"[{run_name}] EVAL step={step_num} | "
             f"within_ABX={metrics['within_abx']:.2f}% across_ABX={metrics['across_abx']:.2f}% "
             f"(gap={metrics['speaker_gap_abx']:.2f}%, skipped={metrics['skipped_short_pct']:.1f}%) | "
             f"STOI={metrics['stoi']:.3f} SpkSim={metrics['spk_sim']:.3f} "
-            f"Mel={metrics['mel_loss']:.3f} SI-SNR={metrics['si_snr']:.2f} ({metrics['eval_sec']}s)",
+            f"Mel={metrics['mel_loss']:.3f} SI-SNR={metrics['si_snr']:.2f}{music_str} ({metrics['eval_sec']}s)",
             flush=True,
         )
 
@@ -935,14 +1005,43 @@ def main():
                 "eval/mean_seg_frames": metrics["mean_seg_frames"],
                 "eval/time_sec": metrics["eval_sec"],
             }
+            if args.eval_music:
+                for mk in (
+                    "music_mel_loss",
+                    "music_si_snr",
+                    "music_stft_sc",
+                    "music_pitch_1st_same",
+                    "music_pitch_1st_cross",
+                    "music_pitch_2st_same",
+                    "music_pitch_2st_cross",
+                    "music_pitch_5st_cross",
+                    "music_timbre_1st",
+                    "music_chord_same_inst",
+                    "music_chord_cross_inst",
+                    "music_rhythm_period_same_kit",
+                    "music_rhythm_period_cross_kit",
+                    "music_rhythm_dtw_cross_kit",
+                ):
+                    if mk in metrics:
+                        wb_eval[f"music/{mk}"] = metrics[mk]
             for i, s in enumerate(audio_samples):
                 wb_eval[f"eval/audio_{i}_recon"] = wandb.Audio(
                     s["hat"],
                     sample_rate=s["sr"],
                     caption=f"{s['uid']} | step={step_num} STOI={s['stoi']} SpkSim={s['spk_sim']}",
                 )
-                if step_num <= max(args.eval_every, 1000):
+                if step_num <= max(args.eval_every, 2000):
                     wb_eval[f"eval/audio_{i}_ref"] = wandb.Audio(
+                        s["ref"], sample_rate=s["sr"], caption=f"{s['uid']} (ground truth)"
+                    )
+            for i, s in enumerate(music_samples):
+                wb_eval[f"music/audio_{i}_recon"] = wandb.Audio(
+                    s["hat"],
+                    sample_rate=s["sr"],
+                    caption=f"{s['uid']} | step={step_num} Mel={s['mel']} SI-SNR={s['si_snr']:+.2f}dB",
+                )
+                if step_num <= max(args.eval_every, 2000):
+                    wb_eval[f"music/audio_{i}_ref"] = wandb.Audio(
                         s["ref"], sample_rate=s["sr"], caption=f"{s['uid']} (ground truth)"
                     )
             wb_run.log(wb_eval, step=step_num)
@@ -953,10 +1052,13 @@ def main():
             "model_size": args.model_size,
             "frame_rate": cfg.frame_rate,
             "downsample_kernel_size": cfg.downsample_kernel_size,
+            "latent_dim": cfg.latent_dim,
+            "context": cfg.context,
             "mode": args.mode,
             "model": model.state_dict(),
             "ema_model": ema_model.state_dict(),
             "metrics": metrics,
+            "args": vars(args),
         }
         torch.save(payload, ckpt_dir / "latest.pt")
         if metrics["across_abx"] < best_across_abx:
@@ -1241,6 +1343,12 @@ def main():
                 l_aux_weighted = cpc50_lambda_now * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {**rm2_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "multi_timescale_cpc":
+                assert isinstance(aux_module, MultiTimescaleMelCPCLoss)
+                l_aux_raw, ms_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**ms_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
             elif args.mode in ("riviere_mel_v2_slots", "riviere_mel_v2_dist"):
                 assert isinstance(aux_module, nn.ModuleDict)
                 l_cpc_v2, rm2_m = aux_module["cpc"].forward_with_metrics(mu, wav)

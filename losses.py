@@ -2466,28 +2466,34 @@ class _VTLPLogMel50Hz(nn.Module):
         alpha_min: float = 0.80,
         alpha_max: float = 1.25,
         use_noise_gamma: bool = True,
+        aug_mode: str = "vtlp",
+        eq_max_db: float = 0.35,
     ) -> torch.Tensor:
         B, F_bins, T_in = spec_mag.shape
         device = spec_mag.device
-        nyq = self.sample_rate / 2.0
 
-        # Per-clip VTLP warp factor alpha_b (shifts F0 + formants together!)
-        alpha = torch.empty(B, 1, device=device).uniform_(alpha_min, alpha_max)
-        f_row = self.f_bins.to(device=device, dtype=torch.float32).unsqueeze(0)  # [1, F]
+        if aug_mode == "pitch_safe":
+            # Zero frequency warping (0.00 semitone pitch preservation for music + speech!)
+            warped = spec_mag
+        else:
+            nyq = self.sample_rate / 2.0
+            # Per-clip VTLP warp factor alpha_b (shifts F0 + formants together!)
+            alpha = torch.empty(B, 1, device=device).uniform_(alpha_min, alpha_max)
+            f_row = self.f_bins.to(device=device, dtype=torch.float32).unsqueeze(0)  # [1, F]
 
-        # Piecewise-linear VTLP mapping: f_hi*1.25 = 6000 < f_max = 8000 -> always strictly monotonic
-        f_low = f_row * alpha
-        f_mid = self.f_hi * alpha + (f_row - self.f_hi) * (self.f_max - self.f_hi * alpha) / (self.f_max - self.f_hi)
-        f_src = torch.where(f_row <= self.f_hi, f_low, torch.where(f_row <= self.f_max, f_mid, f_row))
+            # Piecewise-linear VTLP mapping: f_hi*1.25 = 6000 < f_max = 8000 -> always strictly monotonic
+            f_low = f_row * alpha
+            f_mid = self.f_hi * alpha + (f_row - self.f_hi) * (self.f_max - self.f_hi * alpha) / (self.f_max - self.f_hi)
+            f_src = torch.where(f_row <= self.f_hi, f_low, torch.where(f_row <= self.f_max, f_mid, f_row))
 
-        bin_pos = ((f_src / nyq) * (F_bins - 1)).clamp(0.0, float(F_bins - 1) - 1e-4)
-        idx0 = bin_pos.long()
-        idx1 = idx0 + 1
-        frac = (bin_pos - idx0.float()).unsqueeze(-1)  # [B, F, 1]
+            bin_pos = ((f_src / nyq) * (F_bins - 1)).clamp(0.0, float(F_bins - 1) - 1e-4)
+            idx0 = bin_pos.long()
+            idx1 = idx0 + 1
+            frac = (bin_pos - idx0.float()).unsqueeze(-1)  # [B, F, 1]
 
-        s0 = torch.gather(spec_mag, 1, idx0.unsqueeze(-1).expand(-1, -1, T_in))
-        s1 = torch.gather(spec_mag, 1, idx1.unsqueeze(-1).expand(-1, -1, T_in))
-        warped = (1.0 - frac) * s0 + frac * s1  # [B, F, T_in]
+            s0 = torch.gather(spec_mag, 1, idx0.unsqueeze(-1).expand(-1, -1, T_in))
+            s1 = torch.gather(spec_mag, 1, idx1.unsqueeze(-1).expand(-1, -1, T_in))
+            warped = (1.0 - frac) * s0 + frac * s1  # [B, F, T_in]
 
         mel = torch.einsum("bft,fm->btm", warped, self.mel_fb.to(device=device, dtype=torch.float32))
         if mel.shape[1] >= target_t:
@@ -2495,15 +2501,27 @@ class _VTLPLogMel50Hz(nn.Module):
         else:
             mel = F.pad(mel, (0, 0, 0, target_t - mel.shape[1]), mode="replicate")
 
-        # Optional non-linear dynamic perturbation before log (for mixed cross-batch negs)
-        if use_noise_gamma:
+        if aug_mode == "pitch_safe":
+            # Mild broadband noise floor + smooth random EQ spline (perturbs timbre/mic/room EQ without shifting pitch!)
             mel_rms = mel.mean(dim=(1, 2), keepdim=True).clamp_min(1e-5)
-            eps = torch.empty(B, 1, 1, device=device).uniform_(0.0, 0.02)
+            eps = torch.empty(B, 1, 1, device=device).uniform_(0.0, 0.015)
             mel = mel + eps * mel_rms * torch.rand_like(mel)
-            gamma = torch.empty(B, 1, 1, device=device).uniform_(0.80, 1.20)
-            mel = mel.clamp_min(1e-5).pow(gamma)
+            log_mel = torch.log(mel.clamp_min(1e-5))
+            if eq_max_db > 0.0:
+                knots = torch.empty(B, 1, 6, device=device).uniform_(-eq_max_db, eq_max_db)
+                eq_curve = F.interpolate(knots, size=self.n_mels, mode="linear", align_corners=True)  # [B, 1, M]
+                log_mel = log_mel + eq_curve
+            lm = _clip_cmvn(log_mel)
+        else:
+            # Optional non-linear dynamic perturbation before log (for mixed cross-batch negs)
+            if use_noise_gamma:
+                mel_rms = mel.mean(dim=(1, 2), keepdim=True).clamp_min(1e-5)
+                eps = torch.empty(B, 1, 1, device=device).uniform_(0.0, 0.02)
+                mel = mel + eps * mel_rms * torch.rand_like(mel)
+                gamma = torch.empty(B, 1, 1, device=device).uniform_(0.80, 1.20)
+                mel = mel.clamp_min(1e-5).pow(gamma)
 
-        lm = _clip_cmvn(torch.log(mel.clamp_min(1e-5)))  # [B, target_t, n_mels]
+            lm = _clip_cmvn(torch.log(mel.clamp_min(1e-5)))  # [B, target_t, n_mels]
 
         # Light SpecAugment frequency masking (1 random band of 0..freq_mask_max bins per clip)
         if self.freq_mask_max > 0:
@@ -2550,10 +2568,13 @@ class RiviereMelV2CPCLoss(nn.Module):
         use_noise_gamma: bool = True,
         ctr_weight: float = 0.30,
         fut_weight: float = 0.70,
+        aug_mode: str = "vtlp",
     ):
         super().__init__()
         assert neg_mode in ("same", "mixed"), f"Unsupported neg_mode: {neg_mode}"
         assert n_vtlp_views in (1, 2), f"Unsupported n_vtlp_views: {n_vtlp_views}"
+        assert aug_mode in ("vtlp", "pitch_safe"), f"Unsupported aug_mode: {aug_mode}"
+        self.aug_mode = aug_mode
         sub_f = 50.0 / float(frame_rate)
         assert abs(sub_f - round(sub_f)) < 1e-6 and int(round(sub_f)) >= 1, (
             f"50 Hz mel grid must be an integer multiple of frame_rate={frame_rate}"
@@ -2717,15 +2738,18 @@ class RiviereMelV2CPCLoss(nn.Module):
                 alpha_min=self.alpha_min,
                 alpha_max=self.alpha_max,
                 use_noise_gamma=self.use_noise_gamma,
+                aug_mode=self.aug_mode,
             )
             return self._loss_for_view(mu_q, q0, qk_list, lm50, T)
 
         # Stratified dual VTLP views: guaranteed both shorter-vocal-tract (up) & longer-vocal-tract (down)!
         lm_up = self.mel.sample_view(
-            spec_mag, target_t, alpha_min=self.alpha_min, alpha_max=1.02, use_noise_gamma=self.use_noise_gamma
+            spec_mag, target_t, alpha_min=self.alpha_min, alpha_max=1.02,
+            use_noise_gamma=self.use_noise_gamma, aug_mode=self.aug_mode,
         )
         lm_dn = self.mel.sample_view(
-            spec_mag, target_t, alpha_min=0.98, alpha_max=self.alpha_max, use_noise_gamma=self.use_noise_gamma
+            spec_mag, target_t, alpha_min=0.98, alpha_max=self.alpha_max,
+            use_noise_gamma=self.use_noise_gamma, aug_mode=self.aug_mode,
         )
         l1, m1 = self._loss_for_view(mu_q, q0, qk_list, lm_up, T)
         l2, m2 = self._loss_for_view(mu_q, q0, qk_list, lm_dn, T)
@@ -2834,3 +2858,209 @@ class DenseDistanceMatchLoss(nn.Module):
                 "dense_dist_corr": round(corr, 4),
             }
         return loss, metrics
+
+
+# ---------------------------------------------------------------------------
+# Exp 19: Multi-Timescale Self-Supervised CPC for Universal Audio (Speech + Music)
+# ---------------------------------------------------------------------------
+
+class MultiTimescaleMelCPCLoss(nn.Module):
+    """Exp 19E: Strictly-causal Multi-Timescale CPC across Short, Medium, and Long horizons.
+
+    All three timescales share a single pitch-safe augmented 50 Hz Log-Mel STFT and have
+    exact 0.000 backward leak into causal `mu_t`:
+      - Current anchor (`l_ctr`, w=0.25): 40 ms right-looking detached anchor (same-clip, ±40 ms excl)
+      - Short (`l_short`, w=0.40): 40-100 ms ahead (50 Hz frames k=2,3,4,5; phonemes & attacks)
+      - Medium (`l_mid`, w=0.20): 160-600 ms ahead (160 ms right-looking pooled mel windows,
+        offsets d=(4, 8, 12) latent frames @ 25 Hz; mixed clip+batch negs -> syllables, notes, motifs)
+      - Long (`l_long`, w=0.15): 0.80-2.52 s ahead (480 ms right-looking pooled mel windows,
+        offsets d=(20, 36, 52) latent frames @ 25 Hz; mixed clip+batch negs on 6.25 Hz candidate grid
+        -> prevents RoPE clock cheat while learning beats, bars, harmonic progressions & prosody!)
+    """
+
+    def __init__(
+        self,
+        latent_dim: int = 64,
+        hidden_dim: int = 256,
+        sample_rate: int = 24000,
+        frame_rate: float = 25.0,
+        short_offsets_50hz: tuple[int, ...] = (2, 3, 4, 5),
+        mid_offsets_lat: tuple[int, ...] = (4, 8, 12),
+        long_offsets_lat: tuple[int, ...] = (20, 36, 52),
+        temperature: float = 0.1,
+        aug_mode: str = "pitch_safe",
+        freq_mask_max: int = 4,
+        w_ctr: float = 0.25,
+        w_short: float = 0.40,
+        w_mid: float = 0.20,
+        w_long: float = 0.15,
+    ):
+        super().__init__()
+        self.short_cpc = RiviereMelV2CPCLoss(
+            latent_dim=latent_dim,
+            hidden_dim=hidden_dim,
+            sample_rate=sample_rate,
+            frame_rate=frame_rate,
+            offsets_50hz=short_offsets_50hz,
+            temperature=temperature,
+            neg_mode="same",
+            n_vtlp_views=1,
+            freq_mask_max=freq_mask_max,
+            use_noise_gamma=False,
+            ctr_weight=w_ctr / max(w_ctr + w_short, 1e-6),
+            fut_weight=w_short / max(w_ctr + w_short, 1e-6),
+            aug_mode=aug_mode,
+        )
+        self.sub = self.short_cpc.sub  # 2 @ 25 Hz
+        self.temperature = temperature
+        self.aug_mode = aug_mode
+        self.mid_offsets = mid_offsets_lat
+        self.long_offsets = long_offsets_lat
+        self.w_ctr = w_ctr
+        self.w_short = w_short
+        self.w_mid = w_mid
+        self.w_long = w_long
+
+        # Medium-horizon target encoder (160 ms right-looking pooled mel -> D)
+        self.mid_win_50hz = 8   # 8 x 20 ms = 160 ms
+        self.g_mid = nn.Sequential(
+            nn.Linear(80, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, latent_dim, bias=False),
+        )
+        self.mid_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in mid_offsets_lat])
+        for h in self.mid_heads:
+            nn.init.zeros_(h.weight)
+
+        # Long-horizon target encoder (480 ms right-looking pooled mel -> D)
+        self.long_win_50hz = 24  # 24 x 20 ms = 480 ms (~1 beat @ 125 BPM)
+        self.g_long = nn.Sequential(
+            nn.Linear(80, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, latent_dim, bias=False),
+        )
+        self.long_heads = nn.ModuleList([nn.Linear(latent_dim, latent_dim, bias=False) for _ in long_offsets_lat])
+        for h in self.long_heads:
+            nn.init.zeros_(h.weight)
+
+        self.last_metrics: dict[str, float] = {}
+
+    def _pooled_mixed_cpc(
+        self,
+        mu: torch.Tensor,
+        lm50: torch.Tensor,
+        win_50hz: int,
+        offsets_lat: tuple[int, ...],
+        g_net: nn.Module,
+        heads: nn.ModuleList,
+        cand_stride_lat: int,
+        excl_radius_cand: int,
+        prefix: str,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Strictly causal right-looking pooled CPC with mixed (same-clip + cross-batch) negatives.
+
+        Target index u (in latent units) pools lm50[sub*u : sub*u + win_50hz], starting strictly at
+        time u / frame_rate with 0.000 backward leak into mu_t whenever offset d >= 1!
+        """
+        B, T, D = mu.shape
+        device = mu.device
+        sub = self.sub
+
+        # Compute right-looking pooled mel windows aligned to latent grid u = 0 .. U-1
+        # lm50: [B, T50, 80] -> [B, 80, T50]
+        lm_t = lm50.transpose(1, 2)
+        pooled = F.avg_pool1d(lm_t, kernel_size=win_50hz, stride=sub).transpose(1, 2)  # [B, U, 80]
+        U = pooled.shape[1]
+        max_d = max(offsets_lat)
+        if U <= max_d + 2:
+            zero = mu.sum() * 0.0
+            return zero, {f"{prefix}_loss": 0.0}
+
+        # Encode all pooled windows -> clip-CMVN -> unit norm
+        z_all = F.normalize(_clip_cmvn(g_net(pooled)), dim=-1)  # [B, U, D]
+
+        # Subsample query & candidate indices by cand_stride_lat (keeps 8s clips fast & low VRAM!)
+        # All offsets_lat are multiples of cand_stride_lat so positives land exactly on candidate grid!
+        q_start = max(1, cand_stride_lat)
+        q_end = min(T, U - max_d)
+        q_lat_idx = torch.arange(q_start, q_end, cand_stride_lat, device=device)  # [Q]
+        c_lat_idx = torch.arange(q_start, U, cand_stride_lat, device=device)      # [C]
+        if len(q_lat_idx) < 2 or len(c_lat_idx) < 4:
+            zero = mu.sum() * 0.0
+            return zero, {f"{prefix}_loss": 0.0}
+
+        mu_q = mu[:, q_lat_idx, :].float()  # [B, Q, D]
+        t_cand = z_all[:, c_lat_idx, :]     # [B, C, D]
+        Q, C = mu_q.shape[1], t_cand.shape[1]
+
+        t_flat = t_cand.reshape(B * C, D)
+        b_q = torch.arange(B, device=device).repeat_interleave(Q)
+        b_c = torch.arange(B, device=device).repeat_interleave(C)
+        same_clip = b_q[:, None] == b_c[None, :]  # [B*Q, B*C]
+        c_local = torch.arange(C, device=device).repeat(B)  # [B*C]
+
+        losses = []
+        metrics: dict[str, float] = {}
+        for head, d in zip(heads, offsets_lat):
+            assert d % cand_stride_lat == 0, f"offset {d} must be divisible by cand_stride_lat={cand_stride_lat}"
+            shift_c = d // cand_stride_lat
+            qk = F.normalize(mu_q + head(mu_q), dim=-1).reshape(B * Q, D)
+            logits = (qk @ t_flat.T) / self.temperature  # [B*Q, B*C]
+            pos_local = (torch.arange(Q, device=device) + shift_c).repeat(B)
+            fy = b_q * C + pos_local
+            dist = (c_local[None, :] - pos_local[:, None]).abs()
+            excl = same_clip & (dist > 0) & (dist <= excl_radius_cand)
+            logits = logits.masked_fill(excl, -1e4)
+            losses.append(F.cross_entropy(logits, fy))
+            with torch.no_grad():
+                metrics[f"{prefix}_acc_d{d}"] = round(100.0 * (logits.argmax(dim=-1) == fy).float().mean().item(), 2)
+
+        loss = torch.stack(losses).mean()
+        metrics[f"{prefix}_loss"] = round(float(loss.item()), 4)
+        return loss, metrics
+
+    def forward_with_metrics(
+        self, mu: torch.Tensor, wav_24k: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        _, T, _ = mu.shape
+        spec_mag, target_t = self.short_cpc.mel.stft_mag(wav_24k)
+        lm50 = self.short_cpc.mel.sample_view(
+            spec_mag,
+            target_t,
+            alpha_min=1.0,
+            alpha_max=1.0,
+            use_noise_gamma=False,
+            aug_mode=self.aug_mode,
+        )
+
+        # 1. Current + Short (40-100 ms) using the shared augmented lm50 view
+        sc = self.short_cpc
+        max_t = (sc.sub * (T - 1) - max(sc.offsets) - sc.g_mel_kernel + 1) // sc.sub
+        t_end = min(T - 1, max_t + 1)
+        mu_q = mu[:, 1:t_end, :].float()
+        q0 = F.normalize(mu_q, dim=-1)
+        qk_list = [F.normalize(mu_q + head(mu_q), dim=-1) for head in sc.delta_heads]
+        l_short_bundle, m_short = sc._loss_for_view(mu_q, q0, qk_list, lm50, T)
+
+        # 2. Medium (160-600 ms, 160 ms windows, 12.5 Hz grid stride=2, +-2 excl = +-160 ms)
+        l_mid, m_mid = self._pooled_mixed_cpc(
+            mu, lm50, win_50hz=self.mid_win_50hz, offsets_lat=self.mid_offsets,
+            g_net=self.g_mid, heads=self.mid_heads, cand_stride_lat=2, excl_radius_cand=2, prefix="ms_mid",
+        )
+
+        # 3. Long (0.80-2.52 s, 480 ms windows, 6.25 Hz grid stride=4, +-3 excl = +-480 ms)
+        l_long, m_long = self._pooled_mixed_cpc(
+            mu, lm50, win_50hz=self.long_win_50hz, offsets_lat=self.long_offsets,
+            g_net=self.g_long, heads=self.long_heads, cand_stride_lat=4, excl_radius_cand=3, prefix="ms_long",
+        )
+
+        total = (self.w_ctr + self.w_short) * l_short_bundle + self.w_mid * l_mid + self.w_long * l_long
+        metrics = {**m_short, **m_mid, **m_long}
+        return total, metrics
+
+    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        self.last_metrics = metrics
+        return loss

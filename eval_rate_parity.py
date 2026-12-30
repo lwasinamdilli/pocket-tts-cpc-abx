@@ -76,12 +76,14 @@ def extract_ema_latents(
     if dsk is not None:
         dsk = int(dsk)
     model_size = ck.get("model_size", args.get("model_size", "pocket"))
+    latent_dim = int(ck.get("latent_dim", args.get("latent_dim", 32)))
+    context = int(ck.get("context", args.get("context", 250)))
     step = int(ck.get("step", -1))
 
     cfg = (
-        MimiVAEConfig.pocket(frame_rate=fr, downsample_kernel_size=dsk)
+        MimiVAEConfig.pocket(frame_rate=fr, downsample_kernel_size=dsk, latent_dim=latent_dim, context=context)
         if model_size == "pocket"
-        else MimiVAEConfig.calm(frame_rate=fr, downsample_kernel_size=dsk)
+        else MimiVAEConfig.calm_speech(frame_rate=fr, downsample_kernel_size=dsk, latent_dim=latent_dim, context=context)
     )
     model = PocketMimiVAE(cfg).to(device).eval()
     state = ck.get("ema_model", ck.get("model"))
