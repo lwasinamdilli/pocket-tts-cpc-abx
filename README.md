@@ -442,14 +442,37 @@ Motivated by CALM's split speech/music objectives and our live finding that VTLP
    - **Real Music Recon:** SI-SNR jumped **`+6.05 dB`** (`-3.58 → +2.47 dB`, **`+11.1 dB`** over speech-only `19A`!), STFT-SC plunged `0.517 → 0.379`, Mel `0.516 → 0.477`.
    - **Speech Recon (in only 5k effective speech steps!):** `STOI 0.830 → 0.877`, `SpkSim 0.898 → 0.922`, `Mel 0.314 → 0.293`, `SI-SNR -9.05 → -1.93 dB` — beating 10k speech-only Exp 17 (`0.852 / 0.903 / 0.300 / -5.90 dB`) on every audio metric!
    - **Musical Structure:** 1-st/2-st cross-timbre pitch plunged to **`5.8% / 1.9%`** (6–8× better than Exp 18!), timbre hit **`0.1%`** (99.9% acc!), and polyphonic chords plunged to `5.6% / 14.3%`.
-3. **Multi-Timescale + 5s Context (`19E`) unlocked polyphonic harmony (`0.8%` same / `9.9%` cross-instrument chord ABX!)** and best speech STOI (`0.882`) + music Mel (`0.476`), while diagnostics showed why `19E` trailed `19D` by `+1.0` pt on Speech ABX: `w_short` was diluted (`0.70 → 0.40`) and single-frame `mu_t` barely predicted `>1s` mixed-batch targets (`ms_long_acc ≈ 1.5%`, acting mostly as a temporal smoother `lag2=0.43` vs `0.32`). Adding a causal context GRU for `Mid/Long` while keeping full `w_short` weight + speech-only VTLP (domain-conditional aug!) is the obvious next upgrade!
+3. **Multi-Timescale + 5s Context (`19E`) unlocked polyphonic harmony (`0.8%` same / `9.9%` cross-instrument fixed-root chord ABX!)** and best speech STOI (`0.882`) + music Mel (`0.476`), while independent audit (`/root/work/exp19_check/REPORT.md`) confirmed that transposed-root chord ABX is near chance (`~50%`) for all models (since codecs preserve absolute pitch) and that `19E` changed 5 knobs at once (`w_short 0.70→0.40`, single-frame `mu_t` predicting `>1s` mixed-batch targets at `ms_long_acc ≈ 1.5%`).
+
+---
+
+### Experiment 20 (Running — 10,000 Steps) — Controlled `64-D` Universal Audio Ablation (Speech + Music + Environmental Audio)
+
+Directly addressing every open question from the Exp 19 audit, Exp 20 runs a strictly controlled 4-run **`25 Hz × 64-D`** (`4.0 s` crops, `ctx=250`, `bs=16`, `λ=2.5`, shared `init_codec_s42.pt`, W&B group `exp20_universal_64d`, auto-synced to R2 `tts-v3-model-artifacts/AWA-CODEC/exp20_universal_64d/`) evaluated on **LibriSpeech/Libri-Light Speech**, **strictly artist-disjoint FMA Music (60 clips, 0 train artists)**, **Pitch / Timbre / Fixed & Transposed Chord / Rhythm**, and **strictly held-out ESC-50 Fold 5 Environmental Audio (400 clips, 50 balanced classes, zero AudioSet overlap)** at Steps `2k, 5k, 8k, 10k`:
+
+| Run | Data Mix | Latent / Mode | Target Aug | Controlled Question Tested | W&B Run |
+| --- | :---: | :---: | :---: | --- | --- |
+| **`exp20a_speech_only_64d`** | `100% Speech` | `25 Hz × 64-D` (`riviere_mel_v2`) | `pitch_safe` | Exact missing `64-D` speech-only control for `19D` (matched speech exposure @ `5k`, matched updates @ `10k`) | [ggwgw9dv](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/ggwgw9dv) |
+| **`exp20b_joint_64d_domaug`** | `50% Sp + 50% Mu` | `25 Hz × 64-D` (`riviere_mel_v2`) | `domain_aware` *(VTLP `[0.88,1.14]` speech only; `pitch_safe` music)* | Recover full speech speaker-invariance without hurting `0.00`-semitone musical pitch | [uqcbfu37](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/uqcbfu37) |
+| **`exp20c_joint_64d_addmid`** | `50% Sp + 50% Mu` | `25 Hz × 64-D` (`riviere_mel_v2_addmid`) | `pitch_safe` | Strict single-variable additive `Causal-GRU` mid-horizon CPC (`+0.25 × l_mid`, `160–480 ms`, untouched `w_short=0.70`, `0.00e+00` causality/leak) | [vqrgi5me](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/vqrgi5me) |
+| **`exp20d_3domain_64d`** | `33% Sp + 33% Mu + 33% AudioSet` | `25 Hz × 64-D` (`riviere_mel_v2`) | `pitch_safe` | True 3-domain universal tokenizer tested zero-overlap on real ESC-50 Fold 5 | [kniurlj0](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/kniurlj0) |
+
+**Pre-Launch Reference Baselines on New Strictly Artist-Disjoint FMA + Zero-Shot ESC-50 Fold 5:**
+
+| Reference Checkpoint | Artist-Disjoint FMA `Mel / SNR / SC` | Pitch `1st(x)/2st(x)` | Chord `Same / Cross / Transp` | **ESC-50 Fold 5 `Sound ABX (↓)`** | **ESC-50 `Mel / SNR / SC`** |
+| --- | :---: | :---: | :---: | ---: | :---: |
+| `Exp 18` (`100k, 32-D`, Speech VTLP) | `0.607 / -7.53 dB / 0.643` | `37.3% / 15.0%` | `32.9% / 45.2% / 48.2%` | `16.98%` | `0.501 / -19.19 dB / 0.803` |
+| `Exp 19D` (`10k, 64-D`, 50/50 Sp+Mu) | `0.477 / +2.15 dB / 0.386` | `5.8% / 1.9%` | `5.6% / 14.3% / 53.6%` | `21.28%` | `0.383 / -13.15 dB / 0.656` |
 
 ---
 
 ## Repository Layout
 
-- `mimi_vae.py` — Pocket TTS 20.58M causal continuous VAE (configurable `frame_rate` & `downsample_kernel_size`, optional decoder speaker branch, leak-free `encode_masked_from_conv`).
-- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large & Mini-HuBERT distillation, CPC, `CMVNMFCC50CPCLoss`, `RiviereMelCPCLoss`, and rate-generalized Option A VTLP `RiviereMelV2CPCLoss`.
+- `mimi_vae.py` — Pocket TTS 20.59M causal continuous VAE (configurable `frame_rate`, `downsample_kernel_size`, `latent_dim`, `context`, optional decoder speaker branch, leak-free `encode_masked_from_conv`).
+- `losses.py` — MS-STFT Discriminator, Multi-Scale Mel loss, WavLM-Large & Mini-HuBERT distillation, CPC, `CMVNMFCC50CPCLoss`, `RiviereMelCPCLoss`, `RiviereMelV2CPCLoss` (`vtlp` / `pitch_safe` / `domain_aware`), `MultiTimescaleMelCPCLoss`, and strictly causal `AdditiveGRUMidCPCLoss`.
+- `music_data.py` — Multi-domain universal audio crop dataset (`Speech + FMA Music + AudioSet Env` with per-item domain IDs), strictly artist-disjoint FMA eval loader, and ESC-50 Fold-5 environmental audio loader.
+- `eval_universal.py` — Held-out artist-disjoint music reconstruction + Pitch/Timbre/Fixed & Transposed Chord/Rhythm ABX + real ESC-50 50-class Environmental Sound ABX & reconstruction evaluator.
+- `sync_r2_exp18.sh` — Supervisor-managed Cloudflare R2 backup script for Exp 18, Exp 19, Exp 20 checkpoints, logs, and code.
 - `stream_data.py` — Bounded ~3.8 GB rolling multi-dataset Hugging Face Parquet streamer (MLS-Eng 44k hrs + LibriSpeech 960h + native 24 kHz LibriTTS-R) with per-worker 512-crop shuffle reservoirs.
 - `train_ddp.py` — Multi-GPU DDP training loop (`torchrun`) supporting variable frame rates (`12.5/25/50 Hz`) with GAN-safe DDP reducer wiring, delayed CPC ramp, rolling shard streaming, EMA, W&B audio/ABX logging, and resumable checkpointing.
 - `eval_rate_parity.py` — Upstream Libri-Light `within` ABX rate-parity evaluator across native, 25 Hz, and 50 Hz common grids.

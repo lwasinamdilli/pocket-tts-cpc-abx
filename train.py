@@ -31,6 +31,7 @@ from torch.utils.data import DataLoader
 from data import DEFAULT_DATA_DIR, DeterministicCropDataset
 from eval_abx import SpeakerSimilarityScorer, evaluate_model
 from losses import (
+    AdditiveGRUMidCPCLoss,
     BestRQLoss,
     CMVNMFCC50CPCLoss,
     CMVNMFCCKMeansLoss,
@@ -61,8 +62,14 @@ from losses import (
     hinge_gen_loss,
 )
 from mimi_vae import MimiVAEConfig, PocketMimiVAE, count_params
-from eval_universal import evaluate_music_suite
-from music_data import DEFAULT_MUSIC_DIR, UniversalAudioCropDataset, load_heldout_music_clips
+from eval_universal import evaluate_env_suite, evaluate_music_suite
+from music_data import (
+    DEFAULT_ENV_DIR,
+    DEFAULT_MUSIC_DIR,
+    UniversalAudioCropDataset,
+    load_heldout_esc50,
+    load_heldout_music_clips,
+)
 from speech_rank import SpeechRankEMASelfLoss, SpeechRankLoss, SpeechRankXSpkLoss
 
 
@@ -140,6 +147,7 @@ def measure_encoder_grad_norms(
     speakers: torch.Tensor | None = None,
     rank_lambda_now: float = 1.0,
     rank_triples: torch.Tensor | None = None,
+    domain_ids: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Non-destructively measure ||grad_enc(codec_loss)||, ||grad_enc(weighted_aux)||, and their cosine alignment."""
     # Cap micro-batch to 4 items (except speech_rank modes which need full micro-batch speakers)
@@ -148,6 +156,7 @@ def measure_encoder_grad_norms(
         "rank_xspk", "cpc50_rank_xspk", "cpc50_rank_ema",
     )
     x_sub = x if use_rank else x[: min(4, x.shape[0])]
+    dom_sub = None if domain_ids is None else (domain_ids if use_rank else domain_ids[: x_sub.shape[0]])
     enc_params = model.encoder_parameters()
     model.zero_grad(set_to_none=True)
     if aux_module is not None:
@@ -302,8 +311,12 @@ def measure_encoder_grad_norms(
             aux_loss = args.lambda_cpc50 * l_rmp
         elif mode == "riviere_mel_v2":
             assert isinstance(aux_module, RiviereMelV2CPCLoss)
-            l_rm2, _ = aux_module.forward_with_metrics(mu, x_sub)
+            l_rm2, _ = aux_module.forward_with_metrics(mu, x_sub, domain_ids=dom_sub)
             aux_loss = args.lambda_cpc50 * l_rm2
+        elif mode == "riviere_mel_v2_addmid":
+            assert isinstance(aux_module, AdditiveGRUMidCPCLoss)
+            l_am, _ = aux_module.forward_with_metrics(mu, x_sub, domain_ids=dom_sub)
+            aux_loss = args.lambda_cpc50 * l_am
         elif mode == "multi_timescale_cpc":
             assert isinstance(aux_module, MultiTimescaleMelCPCLoss)
             l_ms, _ = aux_module.forward_with_metrics(mu, x_sub)
@@ -421,6 +434,7 @@ def build_argparser() -> argparse.ArgumentParser:
             "riviere_mel_v2",
             "riviere_mel_v2_slots",
             "riviere_mel_v2_dist",
+            "riviere_mel_v2_addmid",
             "multi_timescale_cpc",
         ],
     )
@@ -441,8 +455,12 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--crop-sec", type=float, default=4.0)
     p.add_argument("--music-ratio", type=float, default=0.0, help="Share of music crops (0.0=speech only, 0.5=50/50 joint, 1.0=music only)")
     p.add_argument("--music-dir", type=str, default=DEFAULT_MUSIC_DIR, help="Root dir containing music/train and music/val Parquet shards")
-    p.add_argument("--eval-music", action="store_true", help="Also run held-out music recon + Pitch/Timbre/Chord/Rhythm ABX suite at every eval")
-    p.add_argument("--cpc-aug-mode", type=str, default="vtlp", choices=["vtlp", "pitch_safe"], help="Target mel augmentation mode")
+    p.add_argument("--env-ratio", type=float, default=0.0, help="Share of environmental audio crops (e.g. 0.333 for 3-domain universal)")
+    p.add_argument("--env-dir", type=str, default=DEFAULT_ENV_DIR, help="Root dir containing env/train and env/esc50 Parquet shards")
+    p.add_argument("--eval-music", action="store_true", help="Also run held-out artist-disjoint music recon + Pitch/Timbre/Chord/Rhythm ABX suite")
+    p.add_argument("--eval-env", action="store_true", help="Also run held-out ESC-50 environmental recon + 50-class Sound ABX suite")
+    p.add_argument("--cpc-aug-mode", type=str, default="vtlp", choices=["vtlp", "pitch_safe", "domain_aware"], help="Target mel augmentation mode")
+    p.add_argument("--mid-weight", type=float, default=0.25, help="Additive Causal-GRU medium-horizon CPC weight (riviere_mel_v2_addmid)")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=2, help="Micro-batch accumulation steps")
     p.add_argument("--num-workers", type=int, default=4)
@@ -851,6 +869,23 @@ def main():
             dense_mod = DenseDistanceMatchLoss(top_k_sim=16).to(device)
             aux_module = nn.ModuleDict({"cpc": cpc_v2, "dense": dense_mod})
             aux_params = list(cpc_v2.parameters())
+    elif args.mode == "riviere_mel_v2_addmid":
+        set_seed(args.seed + 9920)
+        offsets_v2 = tuple(int(x) for x in args.cpc_offsets.split(",") if x.strip())
+        aux_module = AdditiveGRUMidCPCLoss(
+            latent_dim=cfg.latent_dim,
+            hidden_dim=args.aux_hidden,
+            sample_rate=cfg.sample_rate,
+            frame_rate=cfg.frame_rate,
+            short_offsets_50hz=offsets_v2,
+            temperature=args.cpc_temp,
+            aug_mode=args.cpc_aug_mode,
+            freq_mask_max=args.freq_mask_max,
+            ctr_weight=args.cpc_ctr_weight,
+            fut_weight=args.cpc_fut_weight,
+            mid_weight=args.mid_weight,
+        ).to(device)
+        aux_params = list(aux_module.parameters())
     elif args.mode == "multi_timescale_cpc":
         set_seed(args.seed + 9919)
         offsets_v2 = tuple(int(x) for x in args.cpc_offsets.split(",") if x.strip())
@@ -885,17 +920,24 @@ def main():
         "rank_xspk", "cpc50_rank_xspk", "cpc50_rank_ema",
     )
     split_dir = Path(args.data_dir) / "LibriSpeech" / args.train_split
-    if args.music_ratio > 0.0:
-        assert not use_rank_mode, "SpeechRank modes do not support music_ratio > 0"
+    need_domain = args.cpc_aug_mode == "domain_aware"
+    if args.music_ratio > 0.0 or args.env_ratio > 0.0:
+        assert not use_rank_mode, "SpeechRank modes do not support music_ratio/env_ratio > 0"
         dataset = UniversalAudioCropDataset(
             speech_dir=split_dir,
             music_dir=Path(args.music_dir) / "train",
+            env_dir=Path(args.env_dir) / "train",
             music_ratio=args.music_ratio,
+            env_ratio=args.env_ratio,
             crop_sec=args.crop_sec,
             sample_rate=cfg.sample_rate,
             seed=args.seed,
+            return_domain=need_domain,
         )
-        data_desc = f"music_ratio={args.music_ratio:.2f}(speech={len(dataset.speech_files)},shards={len(dataset.music_shards)})"
+        data_desc = (
+            f"mix(sp={dataset.speech_ratio:.2f},mu={args.music_ratio:.2f},env={args.env_ratio:.2f} "
+            f"| sp={len(dataset.speech_files)},mu_sh={len(dataset.music_shards)},env_sh={len(dataset.env_shards)})"
+        )
     else:
         dataset = DeterministicCropDataset(
             split_dir=split_dir,
@@ -929,10 +971,11 @@ def main():
     eval_log_path = run_dir / "eval.jsonl"
     spk_scorer: SpeakerSimilarityScorer | None = None
     cached_music_clips = None
+    cached_esc_clips = None
     best_across_abx = float("inf")
 
     def run_eval_and_save(step_num: int) -> None:
-        nonlocal spk_scorer, cached_music_clips, best_across_abx
+        nonlocal spk_scorer, cached_music_clips, cached_esc_clips, best_across_abx
         if args.skip_eval:
             return
         t0 = time.time()
@@ -957,7 +1000,11 @@ def main():
         if args.eval_music:
             if cached_music_clips is None:
                 cached_music_clips = load_heldout_music_clips(
-                    Path(args.music_dir) / "val", n_clips=60, clip_sec=6.0, sample_rate=cfg.sample_rate
+                    Path(args.music_dir) / "val",
+                    n_clips=60,
+                    clip_sec=6.0,
+                    sample_rate=cfg.sample_rate,
+                    exclude_train_artists_dir=Path(args.music_dir) / "train",
                 )
             music_metrics, music_samples = evaluate_music_suite(
                 ema_model,
@@ -967,6 +1014,22 @@ def main():
                 cached_music_clips=cached_music_clips,
             )
             metrics.update(music_metrics)
+
+        env_samples = []
+        if args.eval_env:
+            if cached_esc_clips is None:
+                cached_esc_clips = load_heldout_esc50(
+                    Path(args.env_dir) / "esc50", fold=5, sample_rate=cfg.sample_rate
+                )
+            env_metrics, env_samples = evaluate_env_suite(
+                ema_model,
+                device=device,
+                esc_dir=Path(args.env_dir) / "esc50",
+                n_recon_clips=100,
+                return_audio_samples=2 if wb_run is not None else 0,
+                cached_esc_clips=cached_esc_clips,
+            )
+            metrics.update(env_metrics)
 
         metrics["step"] = step_num
         metrics["mode"] = args.mode
@@ -979,14 +1042,20 @@ def main():
             music_str = (
                 f" | MUSIC Mel={metrics['music_mel_loss']:.3f} SNR={metrics['music_si_snr']:+.2f} "
                 f"Pitch2st(x)={metrics['music_pitch_2st_cross']:.1f}% Timb={metrics['music_timbre_1st']:.1f}% "
-                f"Chord(x)={metrics['music_chord_cross_inst']:.1f}% Rhy(x)={metrics['music_rhythm_period_cross_kit']:.1f}%"
+                f"Chord(x)={metrics['music_chord_cross_inst']:.1f}%"
+            )
+        env_str = ""
+        if args.eval_env:
+            env_str = (
+                f" | ENV Mel={metrics['env_mel_loss']:.3f} SNR={metrics['env_si_snr']:+.2f} "
+                f"ESC50-ABX={metrics['env_class_abx']:.1f}%"
             )
         print(
             f"[{run_name}] EVAL step={step_num} | "
             f"within_ABX={metrics['within_abx']:.2f}% across_ABX={metrics['across_abx']:.2f}% "
             f"(gap={metrics['speaker_gap_abx']:.2f}%, skipped={metrics['skipped_short_pct']:.1f}%) | "
             f"STOI={metrics['stoi']:.3f} SpkSim={metrics['spk_sim']:.3f} "
-            f"Mel={metrics['mel_loss']:.3f} SI-SNR={metrics['si_snr']:.2f}{music_str} ({metrics['eval_sec']}s)",
+            f"Mel={metrics['mel_loss']:.3f} SI-SNR={metrics['si_snr']:.2f}{music_str}{env_str} ({metrics['eval_sec']}s)",
             flush=True,
         )
 
@@ -1018,12 +1087,17 @@ def main():
                     "music_timbre_1st",
                     "music_chord_same_inst",
                     "music_chord_cross_inst",
+                    "music_chord_transposed",
                     "music_rhythm_period_same_kit",
                     "music_rhythm_period_cross_kit",
                     "music_rhythm_dtw_cross_kit",
                 ):
                     if mk in metrics:
                         wb_eval[f"music/{mk}"] = metrics[mk]
+            if args.eval_env:
+                for ek in ("env_mel_loss", "env_si_snr", "env_stft_sc", "env_class_abx"):
+                    if ek in metrics:
+                        wb_eval[f"env/{ek}"] = metrics[ek]
             for i, s in enumerate(audio_samples):
                 wb_eval[f"eval/audio_{i}_recon"] = wandb.Audio(
                     s["hat"],
@@ -1042,6 +1116,16 @@ def main():
                 )
                 if step_num <= max(args.eval_every, 2000):
                     wb_eval[f"music/audio_{i}_ref"] = wandb.Audio(
+                        s["ref"], sample_rate=s["sr"], caption=f"{s['uid']} (ground truth)"
+                    )
+            for i, s in enumerate(env_samples):
+                wb_eval[f"env/audio_{i}_recon"] = wandb.Audio(
+                    s["hat"],
+                    sample_rate=s["sr"],
+                    caption=f"{s['uid']} | step={step_num} Mel={s['mel']} SI-SNR={s['si_snr']:+.2f}dB",
+                )
+                if step_num <= max(args.eval_every, 2000):
+                    wb_eval[f"env/audio_{i}_ref"] = wandb.Audio(
                         s["ref"], sample_rate=s["sr"], caption=f"{s['uid']} (ground truth)"
                     )
             wb_run.log(wb_eval, step=step_num)
@@ -1098,15 +1182,23 @@ def main():
         # Fetch grad_accum micro-batches deterministically
         micro_batches = []
         micro_speakers: list[torch.Tensor | None] = []
+        micro_domains: list[torch.Tensor | None] = []
         for _ in range(args.grad_accum):
             item = next(loader_iter)
             if use_rank_mode:
                 w_mb, spk_mb = item
                 micro_batches.append(w_mb.to(device, non_blocking=True))
                 micro_speakers.append(spk_mb.to(device, non_blocking=True))
+                micro_domains.append(None)
+            elif need_domain and (args.music_ratio > 0.0 or args.env_ratio > 0.0):
+                w_mb, dom_mb = item
+                micro_batches.append(w_mb.to(device, non_blocking=True))
+                micro_speakers.append(None)
+                micro_domains.append(dom_mb.to(device, non_blocking=True))
             else:
                 micro_batches.append(item.to(device, non_blocking=True))
                 micro_speakers.append(None)
+                micro_domains.append(None)
 
         # Pre-mine SpeechRank triples once per micro-batch (shared by grad diagnostics & update)
         micro_triples: list[torch.Tensor | None] = [None] * args.grad_accum
@@ -1176,6 +1268,7 @@ def main():
                 speakers=micro_speakers[0],
                 rank_lambda_now=rank_lambda_now,
                 rank_triples=micro_triples[0],
+                domain_ids=micro_domains[0],
             )
 
         # ---- 1. Discriminator update (bf16 convs, detached fakes, zero extra graph) ----
@@ -1339,10 +1432,16 @@ def main():
                     aux_extra = {**rmp_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
             elif args.mode == "riviere_mel_v2":
                 assert isinstance(aux_module, RiviereMelV2CPCLoss)
-                l_aux_raw, rm2_m = aux_module.forward_with_metrics(mu, wav)
+                l_aux_raw, rm2_m = aux_module.forward_with_metrics(mu, wav, domain_ids=micro_domains[mb_i])
                 l_aux_weighted = cpc50_lambda_now * l_aux_raw
                 if mb_i == 0:
                     aux_extra = {**rm2_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
+            elif args.mode == "riviere_mel_v2_addmid":
+                assert isinstance(aux_module, AdditiveGRUMidCPCLoss)
+                l_aux_raw, am_m = aux_module.forward_with_metrics(mu, wav, domain_ids=micro_domains[mb_i])
+                l_aux_weighted = cpc50_lambda_now * l_aux_raw
+                if mb_i == 0:
+                    aux_extra = {**am_m, "cpc50_lambda": round(cpc50_lambda_now, 4)}
             elif args.mode == "multi_timescale_cpc":
                 assert isinstance(aux_module, MultiTimescaleMelCPCLoss)
                 l_aux_raw, ms_m = aux_module.forward_with_metrics(mu, wav)

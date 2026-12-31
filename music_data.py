@@ -22,6 +22,7 @@ from torch.utils.data import Dataset, IterableDataset
 from data import DEFAULT_DATA_DIR, list_audio_files, load_wav_24k
 
 DEFAULT_MUSIC_DIR = "/dev/shm/abx_data/music"
+DEFAULT_ENV_DIR = "/dev/shm/abx_data/env"
 
 
 def decode_audio_bytes_24k(raw_bytes: bytes, target_sr: int = 24000) -> np.ndarray:
@@ -123,25 +124,39 @@ class UniversalAudioCropDataset(IterableDataset):
         self,
         speech_dir: str | Path = Path(DEFAULT_DATA_DIR) / "LibriSpeech" / "train-clean-100",
         music_dir: str | Path = Path(DEFAULT_MUSIC_DIR) / "train",
+        env_dir: str | Path = Path(DEFAULT_ENV_DIR) / "train",
         music_ratio: float = 0.5,
+        env_ratio: float = 0.0,
         crop_sec: float = 4.0,
         sample_rate: int = 24000,
         seed: int = 42,
         music_pool_tracks: int = 48,
         crops_per_track: int = 6,
+        env_pool_tracks: int = 64,
+        env_crops_per_track: int = 3,
+        return_domain: bool = False,
     ):
         super().__init__()
         self.speech_dir = Path(speech_dir)
         self.music_dir = Path(music_dir)
+        self.env_dir = Path(env_dir)
         self.music_ratio = float(music_ratio)
+        self.env_ratio = float(env_ratio)
+        assert 0.0 <= self.music_ratio + self.env_ratio <= 1.0 + 1e-6, (
+            f"music_ratio + env_ratio must be <= 1.0, got {self.music_ratio} + {self.env_ratio}"
+        )
+        self.speech_ratio = max(0.0, 1.0 - self.music_ratio - self.env_ratio)
         self.crop_samples = int(round(crop_sec * sample_rate))
         self.sample_rate = sample_rate
         self.seed = seed
         self.music_pool_tracks = music_pool_tracks
         self.crops_per_track = crops_per_track
+        self.env_pool_tracks = env_pool_tracks
+        self.env_crops_per_track = env_crops_per_track
+        self.return_domain = return_domain
 
         self.speech_files: list[Path] = []
-        if self.music_ratio < 1.0:
+        if self.speech_ratio > 1e-6:
             all_sp = list_audio_files(self.speech_dir)
             # Filter to utterances long enough (or >= 4.0s; for 8s crops we concatenate two clips from same speaker!)
             self.speech_files = [p for p in all_sp if p.stat().st_size >= 60_000]
@@ -154,10 +169,16 @@ class UniversalAudioCropDataset(IterableDataset):
                 self.by_speaker.setdefault(spk, []).append(p)
 
         self.music_shards: list[Path] = []
-        if self.music_ratio > 0.0:
+        if self.music_ratio > 1e-6:
             self.music_shards = sorted(self.music_dir.glob("*.parquet"))
             if not self.music_shards:
                 raise FileNotFoundError(f"No music parquet shards in {self.music_dir}")
+
+        self.env_shards: list[Path] = []
+        if self.env_ratio > 1e-6:
+            self.env_shards = sorted(self.env_dir.glob("*.parquet"))
+            if not self.env_shards:
+                raise FileNotFoundError(f"No environmental parquet shards in {self.env_dir}")
 
     def _sample_speech_crop(self, rng: random.Random) -> np.ndarray:
         """Sample a crop_samples speech segment; seamlessly concatenates same-speaker clips if crop_sec > clip len."""
@@ -189,10 +210,10 @@ class UniversalAudioCropDataset(IterableDataset):
                 return extract_non_silent_crop(cat, self.crop_samples, rng, max_tries=3, min_rms=0.003)
         return np.zeros(self.crop_samples, dtype=np.float32)
 
-    def _music_track_generator(self, rng: random.Random) -> Iterator[np.ndarray]:
-        """Yields decoded 24 kHz mono music tracks by iterating shuffled shards & row-groups."""
+    def _parquet_track_generator(self, shard_list: list[Path], rng: random.Random) -> Iterator[np.ndarray]:
+        """Yields decoded 24 kHz mono audio tracks by iterating shuffled Parquet shards & row-groups."""
         while True:
-            shards = list(self.music_shards)
+            shards = list(shard_list)
             rng.shuffle(shards)
             for sp in shards:
                 try:
@@ -221,55 +242,81 @@ class UniversalAudioCropDataset(IterableDataset):
                         if len(wav) >= self.crop_samples:
                             yield wav
 
-    def __iter__(self) -> Iterator[torch.Tensor]:
+    def __iter__(self) -> Iterator[torch.Tensor | tuple[torch.Tensor, int]]:
         info = torch.utils.data.get_worker_info()
         wid = info.id if info is not None else 0
         rng = random.Random(self.seed + 7919 * (wid + 1))
 
-        music_gen = self._music_track_generator(rng) if self.music_ratio > 0.0 else None
-        # Reservoir of (wav, remaining_uses)
+        music_gen = self._parquet_track_generator(self.music_shards, rng) if self.music_ratio > 1e-6 else None
+        env_gen = self._parquet_track_generator(self.env_shards, rng) if self.env_ratio > 1e-6 else None
         music_pool: list[list] = []
+        env_pool: list[list] = []
 
-        def sample_music_crop() -> np.ndarray:
-            assert music_gen is not None
-            while len(music_pool) < self.music_pool_tracks:
-                music_pool.append([next(music_gen), self.crops_per_track])
-            slot = rng.randrange(len(music_pool))
-            wav, rem = music_pool[slot]
-            crop = extract_non_silent_crop(wav, self.crop_samples, rng, max_tries=4, min_rms=0.005)
+        def sample_from_pool(gen, pool, pool_size, uses_per_track, min_rms):
+            assert gen is not None
+            while len(pool) < pool_size:
+                pool.append([next(gen), uses_per_track])
+            slot = rng.randrange(len(pool))
+            wav, rem = pool[slot]
+            crop = extract_non_silent_crop(wav, self.crop_samples, rng, max_tries=4, min_rms=min_rms)
             rem -= 1
             if rem <= 0:
-                music_pool[slot] = [next(music_gen), self.crops_per_track]
+                pool[slot] = [next(gen), uses_per_track]
             else:
-                music_pool[slot][1] = rem
+                pool[slot][1] = rem
             return crop
 
         while True:
-            if self.music_ratio >= 1.0:
-                seg = sample_music_crop()
-            elif self.music_ratio <= 0.0:
-                seg = self._sample_speech_crop(rng)
+            u = rng.random()
+            if u < self.music_ratio:
+                seg = sample_from_pool(music_gen, music_pool, self.music_pool_tracks, self.crops_per_track, 0.005)
+                dom = 1
+            elif u < self.music_ratio + self.env_ratio:
+                seg = sample_from_pool(env_gen, env_pool, self.env_pool_tracks, self.env_crops_per_track, 0.003)
+                dom = 2
             else:
-                seg = sample_music_crop() if rng.random() < self.music_ratio else self._sample_speech_crop(rng)
-            yield torch.from_numpy(seg).unsqueeze(0)  # [1, crop_samples]
+                seg = self._sample_speech_crop(rng)
+                dom = 0
+            t = torch.from_numpy(seg).unsqueeze(0)  # [1, crop_samples]
+            if self.return_domain:
+                yield t, dom
+            else:
+                yield t
 
 
 def load_heldout_music_clips(
     val_dir: str | Path = Path(DEFAULT_MUSIC_DIR) / "val",
-    n_clips: int = 80,
+    n_clips: int = 60,
     clip_sec: float = 6.0,
     sample_rate: int = 24000,
+    exclude_train_artists_dir: str | Path | None = Path(DEFAULT_MUSIC_DIR) / "train",
 ) -> list[tuple[str, np.ndarray]]:
-    """Deterministically load n_clips held-out 6s real music segments (middle of 30s tracks)."""
+    """Deterministically load n_clips strictly artist-disjoint held-out 6s real music segments."""
     val_shards = sorted(Path(val_dir).glob("*.parquet"))
     if not val_shards:
         raise FileNotFoundError(f"No held-out music parquet shards in {val_dir}")
+
+    train_artists: set[str] = set()
+    if exclude_train_artists_dir is not None and Path(exclude_train_artists_dir).exists():
+        for tp in sorted(Path(exclude_train_artists_dir).glob("*.parquet")):
+            try:
+                atbl = pq.read_table(tp, columns=["artist"])
+                train_artists.update(str(a.as_py() or "") for a in atbl["artist"])
+            except Exception:
+                pass
+        train_artists.discard("")
+
     crop_samples = int(round(clip_sec * sample_rate))
     clips: list[tuple[str, np.ndarray]] = []
     pf = pq.ParquetFile(val_shards[0])
+    cols = ["audio", "title", "artist"] if "artist" in pf.schema_arrow.names else ["audio", "title"]
     for rg in range(pf.num_row_groups):
-        tbl = pf.read_row_group(rg, columns=["audio", "title"])
+        tbl = pf.read_row_group(rg, columns=cols)
         for i in range(len(tbl)):
+            if train_artists and "artist" in cols:
+                art = str(tbl["artist"][i].as_py() or "")
+                if not art or art in train_artists:
+                    continue
             item = tbl["audio"][i].as_py()
             raw = item["bytes"] if isinstance(item, dict) else item
             title = str(tbl["title"][i].as_py() or f"track_{len(clips)}")
@@ -279,7 +326,6 @@ def load_heldout_music_clips(
                 continue
             if len(wav) < crop_samples + sample_rate * 2:
                 continue
-            # Take center 6s (avoids silent fade-ins/fade-outs)
             mid = (len(wav) - crop_samples) // 2
             seg = wav[mid : mid + crop_samples]
             if float(np.sqrt(np.mean(seg * seg))) < 0.01:
@@ -288,4 +334,37 @@ def load_heldout_music_clips(
             clips.append((f"fma_{len(clips):03d}_{clean_name}", seg.astype(np.float32)))
             if len(clips) >= n_clips:
                 return clips
+    return clips
+
+
+def load_heldout_esc50(
+    esc_dir: str | Path = Path(DEFAULT_ENV_DIR) / "esc50",
+    fold: int = 5,
+    sample_rate: int = 24000,
+) -> list[tuple[str, int, str, np.ndarray]]:
+    """Load strictly held-out ESC-50 Fold `fold` (400 real 5s clips, 50 balanced classes x 8 clips)."""
+    shards = sorted(Path(esc_dir).glob("*.parquet"))
+    if not shards:
+        raise FileNotFoundError(f"No ESC-50 parquet shards in {esc_dir}")
+    clips: list[tuple[str, int, str, np.ndarray]] = []
+    target_len = 5 * sample_rate
+    for sp in shards:
+        pf = pq.ParquetFile(sp)
+        for rg in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg, columns=["filename", "fold", "target", "category", "audio"])
+            for i in range(len(tbl)):
+                if int(tbl["fold"][i].as_py()) != fold:
+                    continue
+                fname = str(tbl["filename"][i].as_py())
+                tgt = int(tbl["target"][i].as_py())
+                cat = str(tbl["category"][i].as_py())
+                item = tbl["audio"][i].as_py()
+                raw = item["bytes"] if isinstance(item, dict) else item
+                wav = decode_audio_bytes_24k(raw, target_sr=sample_rate)
+                if len(wav) >= target_len:
+                    wav = wav[:target_len]
+                else:
+                    wav = np.pad(wav, (0, target_len - len(wav)))
+                clips.append((fname, tgt, cat, wav.astype(np.float32)))
+    clips.sort(key=lambda x: (x[1], x[0]))
     return clips

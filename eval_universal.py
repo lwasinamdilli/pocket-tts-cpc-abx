@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from eval_abx import compute_si_snr, cosine_dtw_matrix
 from losses import MultiScaleMelLoss
 from mimi_vae import PocketMimiVAE
-from music_data import DEFAULT_MUSIC_DIR, load_heldout_music_clips
+from music_data import DEFAULT_ENV_DIR, DEFAULT_MUSIC_DIR, load_heldout_esc50, load_heldout_music_clips
 
 
 def _abx_cosine_triplets(rows: list[list[np.ndarray]]) -> float:
@@ -123,7 +123,7 @@ def evaluate_chord_quality_abx(model: PocketMimiVAE, device: torch.device) -> di
     i0, i1 = int(round(0.12 * fr)), max(int(round(0.12 * fr)) + 1, int(round(0.52 * fr)))
     hv = F.normalize(h[:, i0:i1].mean(dim=1), dim=-1).cpu().numpy().reshape(roots, C, I, R, -1)
 
-    rows_same, rows_cross = [], []
+    rows_same, rows_cross, rows_trans = [], [], []
     for root in range(roots):
         for c1 in range(C):
             for c2 in range(C):
@@ -135,9 +135,13 @@ def evaluate_chord_quality_abx(model: PocketMimiVAE, device: torch.device) -> di
                         for inst2 in range(I):
                             if inst2 != inst:
                                 rows_cross.append([hv[root, c1, inst, r], hv[root, c2, inst, r], hv[root, c1, inst2, (r + 1) % R]])
+                                # Transposed query (different root AND different instrument — audit check!)
+                                root2 = (root + 5) % roots
+                                rows_trans.append([hv[root, c1, inst, r], hv[root, c2, inst, r], hv[root2, c1, inst2, (r + 1) % R]])
     return {
         "music_chord_same_inst": round(_abx_cosine_triplets(rows_same), 2),
         "music_chord_cross_inst": round(_abx_cosine_triplets(rows_cross), 2),
+        "music_chord_transposed": round(_abx_cosine_triplets(rows_trans), 2),
     }
 
 
@@ -330,6 +334,111 @@ def evaluate_music_suite(
         **pitch_timbre,
         **chord_abx,
         **rhythm_abx,
+    }
+    if was_training:
+        model.train()
+    return results, audio_samples
+
+
+@torch.inference_mode()
+def evaluate_env_suite(
+    model: PocketMimiVAE,
+    device: torch.device,
+    esc_dir: str | Path = Path(DEFAULT_ENV_DIR) / "esc50",
+    n_recon_clips: int = 100,
+    return_audio_samples: int = 0,
+    cached_esc_clips: list[tuple[str, int, str, np.ndarray]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Evaluate real-world Environmental Audio reconstruction + 50-class Sound ABX on ESC-50 Fold 5."""
+    was_training = model.training
+    model.eval()
+
+    mel_fn = MultiScaleMelLoss(sample_rate=model.sample_rate).to(device)
+    clips = (
+        cached_esc_clips
+        if cached_esc_clips is not None
+        else load_heldout_esc50(esc_dir, fold=5, sample_rate=model.sample_rate)
+    )
+
+    # Encode all 400 ESC-50 Fold-5 clips in batches on GPU for fast 50-class ABX
+    all_wavs = np.stack([c[3] for c in clips], axis=0)  # [400, 120000]
+    embs = []
+    for i in range(0, len(all_wavs), 20):
+        bx = torch.from_numpy(all_wavs[i : i + 20]).unsqueeze(1).to(device)
+        mu, _ = model.encode_posterior(bx)  # [b, T, D]
+        # Concatenate mean + std across time (captures both timbre and temporal texture of sound events!)
+        feat = torch.cat([mu.mean(dim=1), mu.std(dim=1)], dim=-1)
+        embs.append(F.normalize(feat, dim=-1).cpu().numpy())
+    emb_mat = np.concatenate(embs, axis=0)  # [400, 2D]
+
+    # Exact 50-class environmental sound ABX across strictly different recordings (chance = 50%)
+    by_cls: dict[int, list[int]] = {}
+    for idx, (_fn, tgt, _cat, _w) in enumerate(clips):
+        by_cls.setdefault(tgt, []).append(idx)
+    classes = sorted(by_cls.keys())
+    sim_mat = emb_mat @ emb_mat.T  # [400, 400] cosine similarity matrix
+    pair_errs = []
+    for c1 in classes:
+        idxs1 = by_cls[c1]
+        for c2 in classes:
+            if c1 == c2:
+                continue
+            idxs2 = by_cls[c2]
+            # Vectorized over all (a != x in c1, b in c2)
+            errs = []
+            for ii, a in enumerate(idxs1):
+                for jj, x in enumerate(idxs1):
+                    if ii == jj:
+                        continue
+                    s_ax = sim_mat[a, x]
+                    s_bx = sim_mat[idxs2, x]
+                    errs.append(float(np.mean((s_ax < s_bx) + 0.5 * (s_ax == s_bx))))
+            pair_errs.append(float(np.mean(errs)))
+    env_class_abx = float(np.mean(pair_errs) * 100.0)
+
+    # Reconstruction fidelity on 100 balanced clips (2 per class across all 50 classes)
+    recon_idxs = []
+    for c in classes:
+        recon_idxs.extend(by_cls[c][:2])
+    recon_idxs = recon_idxs[:n_recon_clips]
+    sample_set = set(recon_idxs[:: max(1, len(recon_idxs) // max(1, return_audio_samples))][:return_audio_samples]) if return_audio_samples > 0 else set()
+
+    mels, sisnrs, scs = [], [], []
+    audio_samples = []
+    win = torch.hann_window(1024, device=device)
+    for idx in recon_idxs:
+        fname, _tgt, cat, wav_np = clips[idx]
+        wav = torch.from_numpy(wav_np)[None, None].to(device)
+        mu, _ = model.encode_posterior(wav)
+        spk_cond = model.extract_speaker_cond(wav) if getattr(model, "use_speaker_branch", False) else None
+        x_hat = model.decode_from_latent(mu, spk_cond=spk_cond)[..., : wav.shape[-1]]
+        x_hat_np = x_hat[0, 0].detach().cpu().numpy().astype(np.float32)
+
+        m_loss = float(mel_fn(wav, x_hat).item())
+        snr = compute_si_snr(wav_np, x_hat_np)
+        s_ref = torch.stft(wav.squeeze(1), 1024, 256, 1024, window=win, return_complex=True).abs()
+        s_hat = torch.stft(x_hat.squeeze(1), 1024, 256, 1024, window=win, return_complex=True).abs()
+        sc = float((torch.norm(s_ref - s_hat) / torch.norm(s_ref).clamp_min(1e-6)).item())
+
+        mels.append(m_loss)
+        sisnrs.append(snr)
+        scs.append(sc)
+        if idx in sample_set:
+            audio_samples.append({
+                "uid": f"esc50_{cat}_{Path(fname).stem}",
+                "sr": model.sample_rate,
+                "ref": wav_np,
+                "hat": np.clip(x_hat_np, -1.0, 1.0),
+                "mel": round(m_loss, 3),
+                "si_snr": round(snr, 2),
+            })
+
+    results = {
+        "env_mel_loss": round(float(np.mean(mels)), 4),
+        "env_si_snr": round(float(np.mean(sisnrs)), 3),
+        "env_stft_sc": round(float(np.mean(scs)), 4),
+        "env_class_abx": round(env_class_abx, 2),
+        "n_env_clips": len(mels),
     }
     if was_training:
         model.train()

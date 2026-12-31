@@ -75,11 +75,13 @@ def main():
             "exp16-audio-only-dense",
             "exp17-rate-25hz",
             "exp19-universal",
+            "exp20-universal-64d",
         ],
         help=(
-            "3run..exp17-rate-25hz: previous grids. "
-            "exp19-universal: General-purpose audio tokenization (Music-only 32D, "
-            "Joint Speech+Music 32D current arch, Joint 64D short CPC, Joint 64D Multi-Timescale CPC)."
+            "3run..exp19-universal: previous grids. "
+            "exp20-universal-64d: Audit-driven controlled 64-D universal audio ablation "
+            "(20A speech-only 64D ctrl, 20B joint 64D domain-conditional aug, "
+            "20C joint 64D additive causal-GRU mid-CPC, 20D 3-domain Speech+Music+Env 64D)."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -125,7 +127,113 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp19-universal":
+    if args.grid == "exp20-universal-64d":
+        common_20 = [
+            "--frame-rate",
+            "25.0",
+            "--downsample-kernel",
+            "16",
+            "--latent-dim",
+            "64",
+            "--context",
+            "250",
+            "--crop-sec",
+            "4.0",
+            "--lambda-cpc50",
+            "2.5",
+            "--aux-hidden",
+            "256",
+            "--aux-lr-mult",
+            "2.0",
+            "--cpc-offsets",
+            "2,3,4,5",
+            "--freq-mask-max",
+            "4",
+            "--no-noise-gamma",
+            "--cpc-neg-mode",
+            "same",
+            "--vtlp-views",
+            "1",
+            "--cpc-ctr-weight",
+            "0.30",
+            "--cpc-fut-weight",
+            "0.70",
+            "--cpc-start-step",
+            "200",
+            "--cpc-ramp-end",
+            "1000",
+            "--eval-music",
+            "--eval-env",
+        ]
+        jobs = [
+            {
+                "name": "exp20a_speech_only_64d",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--music-ratio",
+                    "0.0",
+                    "--env-ratio",
+                    "0.0",
+                    "--cpc-aug-mode",
+                    "pitch_safe",
+                    *common_20,
+                ],
+            },
+            {
+                "name": "exp20b_joint_64d_domaug",
+                "gpu": 0,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--music-ratio",
+                    "0.5",
+                    "--env-ratio",
+                    "0.0",
+                    "--cpc-aug-mode",
+                    "domain_aware",
+                    "--vtlp-min",
+                    "0.88",
+                    "--vtlp-max",
+                    "1.14",
+                    *common_20,
+                ],
+            },
+            {
+                "name": "exp20c_joint_64d_addmid",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2_addmid",
+                    "--mid-weight",
+                    "0.25",
+                    "--music-ratio",
+                    "0.5",
+                    "--env-ratio",
+                    "0.0",
+                    "--cpc-aug-mode",
+                    "pitch_safe",
+                    *common_20,
+                ],
+            },
+            {
+                "name": "exp20d_3domain_64d",
+                "gpu": 1,
+                "extra": [
+                    "--mode",
+                    "riviere_mel_v2",
+                    "--music-ratio",
+                    "0.333",
+                    "--env-ratio",
+                    "0.333",
+                    "--cpc-aug-mode",
+                    "pitch_safe",
+                    *common_20,
+                ],
+            },
+        ]
+    elif args.grid == "exp19-universal":
         common_19 = [
             "--frame-rate",
             "25.0",
