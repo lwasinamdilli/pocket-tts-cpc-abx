@@ -460,7 +460,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--eval-music", action="store_true", help="Also run held-out artist-disjoint music recon + Pitch/Timbre/Chord/Rhythm ABX suite")
     p.add_argument("--eval-env", action="store_true", help="Also run held-out ESC-50 environmental recon + 50-class Sound ABX suite")
     p.add_argument("--cpc-aug-mode", type=str, default="vtlp", choices=["vtlp", "pitch_safe", "domain_aware"], help="Target mel augmentation mode")
-    p.add_argument("--mid-weight", type=float, default=0.25, help="Additive Causal-GRU medium-horizon CPC weight (riviere_mel_v2_addmid)")
+    p.add_argument("--mid-weight", type=float, default=0.25, help="Additive medium-horizon CPC weight (riviere_mel_v2_addmid)")
+    p.add_argument("--mid-ctx-type", type=str, default="gru", choices=["gru", "mlp"], help="Mid-horizon context head: causal gru or single-frame mlp")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=2, help="Micro-batch accumulation steps")
     p.add_argument("--num-workers", type=int, default=4)
@@ -870,7 +871,8 @@ def main():
             aux_module = nn.ModuleDict({"cpc": cpc_v2, "dense": dense_mod})
             aux_params = list(cpc_v2.parameters())
     elif args.mode == "riviere_mel_v2_addmid":
-        set_seed(args.seed + 9920)
+        # Match riviere_mel_v2's exact aux seed (+9914) so short_cpc initializes bit-identically to 19D/20B!
+        set_seed(args.seed + 9914)
         offsets_v2 = tuple(int(x) for x in args.cpc_offsets.split(",") if x.strip())
         aux_module = AdditiveGRUMidCPCLoss(
             latent_dim=cfg.latent_dim,
@@ -884,6 +886,9 @@ def main():
             ctr_weight=args.cpc_ctr_weight,
             fut_weight=args.cpc_fut_weight,
             mid_weight=args.mid_weight,
+            alpha_min=args.vtlp_min,
+            alpha_max=args.vtlp_max,
+            mid_ctx_type=args.mid_ctx_type,
         ).to(device)
         aux_params = list(aux_module.parameters())
     elif args.mode == "multi_timescale_cpc":
@@ -1001,7 +1006,7 @@ def main():
             if cached_music_clips is None:
                 cached_music_clips = load_heldout_music_clips(
                     Path(args.music_dir) / "val",
-                    n_clips=60,
+                    n_clips=500,  # loads all 442 strictly artist-disjoint held-out FMA tracks!
                     clip_sec=6.0,
                     sample_rate=cfg.sample_rate,
                     exclude_train_artists_dir=Path(args.music_dir) / "train",
@@ -1025,7 +1030,7 @@ def main():
                 ema_model,
                 device=device,
                 esc_dir=Path(args.env_dir) / "esc50",
-                n_recon_clips=100,
+                n_recon_clips=400,  # all 400 ESC-50 Fold-5 clips (8/class)
                 return_audio_samples=2 if wb_run is not None else 0,
                 cached_esc_clips=cached_esc_clips,
             )
@@ -1040,8 +1045,10 @@ def main():
         music_str = ""
         if args.eval_music:
             music_str = (
-                f" | MUSIC Mel={metrics['music_mel_loss']:.3f} SNR={metrics['music_si_snr']:+.2f} "
-                f"Pitch2st(x)={metrics['music_pitch_2st_cross']:.1f}% Timb={metrics['music_timbre_1st']:.1f}% "
+                f" | MUSIC(60/all{metrics.get('n_music_clips', 60)}) "
+                f"Mel={metrics['music_mel_loss']:.3f}/{metrics.get('music_all_mel_loss', metrics['music_mel_loss']):.3f} "
+                f"SNR={metrics['music_si_snr']:+.2f}/{metrics.get('music_all_si_snr', metrics['music_si_snr']):+.2f} "
+                f"P2x={metrics['music_pitch_2st_cross']:.1f}% Timb={metrics['music_timbre_1st']:.1f}% "
                 f"Chord(x)={metrics['music_chord_cross_inst']:.1f}%"
             )
         env_str = ""
@@ -1079,6 +1086,9 @@ def main():
                     "music_mel_loss",
                     "music_si_snr",
                     "music_stft_sc",
+                    "music_all_mel_loss",
+                    "music_all_si_snr",
+                    "music_all_stft_sc",
                     "music_pitch_1st_same",
                     "music_pitch_1st_cross",
                     "music_pitch_2st_same",

@@ -3111,8 +3111,13 @@ class AdditiveGRUMidCPCLoss(nn.Module):
         ctr_weight: float = 0.30,
         fut_weight: float = 0.70,
         mid_weight: float = 0.25,
+        alpha_min: float = 0.80,
+        alpha_max: float = 1.25,
+        mid_ctx_type: str = "gru",
     ):
         super().__init__()
+        assert mid_ctx_type in ("gru", "mlp"), f"Unsupported mid_ctx_type: {mid_ctx_type}"
+        self.mid_ctx_type = mid_ctx_type
         self.short_cpc = RiviereMelV2CPCLoss(
             latent_dim=latent_dim,
             hidden_dim=hidden_dim,
@@ -3122,6 +3127,8 @@ class AdditiveGRUMidCPCLoss(nn.Module):
             temperature=temperature,
             neg_mode="same",
             n_vtlp_views=1,
+            alpha_min=alpha_min,
+            alpha_max=alpha_max,
             freq_mask_max=freq_mask_max,
             use_noise_gamma=False,
             ctr_weight=ctr_weight,
@@ -3135,8 +3142,24 @@ class AdditiveGRUMidCPCLoss(nn.Module):
         self.mid_weight = mid_weight
         self.mid_win_50hz = 8  # 160 ms right-looking window
 
-        # Strictly causal 1-layer GRU summarizer over mu_{<=t} -> c_t
-        self.ctx_gru = nn.GRU(latent_dim, hidden_dim, num_layers=1, batch_first=True)
+        # Context summarizer over mu: either strictly causal 1-layer GRU (mu_{<=t})
+        # or param-matched single-frame MLP (mu_t only, zero temporal recurrence) for Exp 21C ablation
+        if mid_ctx_type == "gru":
+            self.ctx_gru = nn.GRU(latent_dim, hidden_dim, num_layers=1, batch_first=True)
+            self.ctx_mlp = None
+        else:
+            mlp_w = int(round(hidden_dim * 1.40625))  # 360 @ hidden_dim=256 -> 247.7K params (~GRU 247.3K)
+            self.ctx_gru = None
+            self.ctx_mlp = nn.Sequential(
+                nn.Linear(latent_dim, mlp_w),
+                nn.LayerNorm(mlp_w),
+                nn.GELU(),
+                nn.Linear(mlp_w, mlp_w),
+                nn.LayerNorm(mlp_w),
+                nn.GELU(),
+                nn.Linear(mlp_w, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+            )
         self.mid_heads = nn.ModuleList([nn.Linear(hidden_dim, latent_dim, bias=False) for _ in mid_offsets_lat])
 
         # Target encoder over right-looking 160 ms pooled mel windows
@@ -3173,8 +3196,13 @@ class AdditiveGRUMidCPCLoss(nn.Module):
         qk_list = [F.normalize(mu_q + head(mu_q), dim=-1) for head in sc.delta_heads]
         l_short, m_short = sc._loss_for_view(mu_q, q0, qk_list, lm50, T)
 
-        # 2. Strictly causal GRU context c_t predicting right-looking 160 ms future windows (same-clip negs)
-        c_seq, _ = self.ctx_gru(mu.float())  # [B, T, H], strictly causal!
+        # 2. Mid-horizon context c_t (strictly causal GRU over mu_{<=t} OR single-frame MLP on mu_t)
+        if self.mid_ctx_type == "gru":
+            assert self.ctx_gru is not None
+            c_seq, _ = self.ctx_gru(mu.float())  # [B, T, H], strictly causal!
+        else:
+            assert self.ctx_mlp is not None
+            c_seq = self.ctx_mlp(mu.float())     # [B, T, H], strictly single-frame (zero recurrence!)
         pooled = F.avg_pool1d(lm50.transpose(1, 2), kernel_size=self.mid_win_50hz, stride=self.sub).transpose(1, 2)  # [B, U, 80]
         U = pooled.shape[1]
         z_mid = F.normalize(_clip_cmvn(self.g_mid(pooled)), dim=-1)  # [B, U, D]

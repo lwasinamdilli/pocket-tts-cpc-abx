@@ -467,7 +467,24 @@ Directly addressing every open question from the Exp 19 audit, Exp 20 ran a stri
    - **Pitch & Chord:** **1-st pitch plunged `5.8% → 3.5%`**, **2-st pitch `1.9% → 0.7%` (99.3% acc)**, fixed chord `3.8% / 13.8%`.
    - **Speech & Env SI-SNR:** all-time best **`-1.31 dB`** (speech) and **`-12.59 dB`** (zero-shot ESC-50), with the Causal-GRU mid head actively learning (`gru_mid_acc_d4/d8/d12 = 7.9% / 6.6% / 6.1%`, vs `19E`'s `~1.5%`).
 3. **`exp20a_speech_only_64d` settled the `64-D` & VTLP attribution completely:** At matched speech exposure (`20A @ 5k` vs `19D @ 10k`), adding 50% music gave **`+0.039` STOI, `+0.033` SpkSim, `+7.78 dB` SI-SNR**, and `-0.61` pt tighter speaker gap (`4.35% → 3.74%`). Even with zero music training, `20A @ 10k` hit **`0.0%` 2-st cross-timbre pitch ABX** — proving VTLP (not speech training!) caused Exp 18's `15.0%` pitch degradation, while removing VTLP widens speaker gap to `4.55%` (which `20B` fixes cleanly).
-4. **`exp20d_3domain_64d` (33/33/33 with 4.2h AudioSet) improved ESC-50 Mel to an all-time best `0.369` (and Rhythm `17.5%`, highest rank `29.83`),** but equal 33% weighting on a small/noisy 4.2h YouTube AudioSet pool diluted speech/music steps (`3.3k` each) and did not beat zero-shot ESC-50 Sound ABX (`21.61%` vs `20C`'s `20.58%` / `Exp 18`'s `16.98%`). Combining **`20B` (`domain_aware`) + `20C` (`AdditiveGRUMidCPCLoss`)** — and scaling with a larger, lower-weight (`~10–15%`) clean environmental pool — is the clear winning recipe!
+4. **`exp20d_3domain_64d` (33/33/33 with 4.13h AudioSet) improved ESC-50 Mel to `0.366` across all 400 clips (and Rhythm `17.5%`, highest rank `29.83`),** but independent audit (`/root/work/exp20_check/REPORT.md`) found `738 / 1,500` (`49.2%`) of those AudioSet clips carry a Music or Speech tag and were recycled `~14×`, diluting speech & music steps while failing to improve ESC-50 Sound ABX (`21.61%`).
+5. **Independent Audit Highlights (`/root/work/exp20_check/REPORT.md`, verified against `34fdbeb`):**
+   - `20B` lowered across-speaker speech error on `1,129 / 1,378` ordered phone pairs vs `19D` (consonants `21.90% → 20.10%`, vowels `22.05% → 20.83%`).
+   - `20C` beat `19D` on `298 / 382` additional artist-disjoint FMA tracks (`+0.276 dB`, artist-clustered 95% CI `[+0.217, +0.345] dB`; all-442 **`+2.09 dB` / Mel `0.461`** vs `19D +1.83 dB / 0.468`, `20B +1.81 dB / 0.466`), and cut 10-seed 1-st/2-st pitch error to `3.56% / 0.85%`. On all 400 ESC-50 clips, `19D` led SI-SNR (`-12.40 dB` vs `20B -12.69`, `20C -12.89`).
+   - Caught and patched `alpha_min`/`alpha_max` forwarding into `AdditiveGRUMidCPCLoss` before combining `20B + 20C`.
+
+---
+
+### Experiment 21 (Running — 10,000 Steps) — Controlled `20B + 20C` Combination, Seed Stability & GRU Isolation (`25 Hz × 64-D`)
+
+Following the Exp 20 audit's recommendation, Exp 21 tests the patched combination of **`20B` (`domain_aware` VTLP `0.88–1.14` speech / `pitch_safe` music)** + **`20C` (`AdditiveGRUMidCPCLoss`)** at the exact same `10,000`-step `50/50 Speech+Music` scale (`25 Hz × 64-D`, `4.0 s` crops, `ctx=250`, `bs=16`, `λ=2.5`, matching `short_cpc` init seed `+9914` to `19D/20B`, full **442-clip** artist-disjoint FMA + **400-clip** ESC-50 evals built in, W&B group `exp21_combo_64d`, auto-synced to R2 `tts-v3-model-artifacts/AWA-CODEC/exp21_combo_64d/`):
+
+| Run | GPU | Spec (`50/50 Sp+Mu`, `domain_aware 0.88–1.14`) | Controlled Question Tested | W&B Run |
+| --- | :-: | --- | --- | --- |
+| **`exp21a_combo_s42`** | 0 | `Causal-GRU` mid-CPC (`mid_weight=0.25`, `seed=42`, shared `init_codec_s42.pt`) | Exact `20B + 20C` combo: do `20B`'s speech ABX (`12.82% / 16.10%`) and `20C`'s music/pitch (`+2.09 dB`, `3.6% / 0.85%`) stack? | [fg7rdlzy](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/fg7rdlzy) |
+| **`exp21b_combo_s137`** | 0 | `Causal-GRU` mid-CPC (`mid_weight=0.25`, fresh independent `seed=137`) | Full end-to-end seed stability check (fresh codec + disc + aux + data order) | [q03o0imv](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/q03o0imv) |
+| **`exp21c_combo_nogru_mlp`** | 1 | Param-matched single-frame `MLP` (`247.7K` vs GRU `247.3K`, `0.000` recurrence, `mid_weight=0.25`, `seed=42`) | Strictly isolates Causal GRU temporal recurrence vs. the 160 ms pooled target alone | [zz5jie54](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/zz5jie54) |
+| **`exp21d_combo_mid015`** | 1 | `Causal-GRU` mid-CPC (`mid_weight=0.15`, `seed=42`, shared `init_codec_s42.pt`) | Sensitivity check: does lighter mid-weight preserve 100% of `20B` speech ABX + `20C` music/pitch? | [xp1v3jao](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/xp1v3jao) |
 
 ---
 

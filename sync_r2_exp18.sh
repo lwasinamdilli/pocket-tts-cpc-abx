@@ -7,6 +7,7 @@ BUCKET_PREFIX="${R2_DEST:-r2:tts-v3-model-artifacts/AWA-CODEC}"
 EXP18_DIR="/dev/shm/abx_runs/exp18_scale_25hz_cpc"
 EXP19_DIR="/dev/shm/abx_runs/exp19_universal"
 EXP20_DIR="/dev/shm/abx_runs/exp20_universal_64d"
+EXP21_DIR="/dev/shm/abx_runs/exp21_combo_64d"
 INTERVAL="${SYNC_INTERVAL_SEC:-300}"
 
 sync_once() {
@@ -15,7 +16,8 @@ sync_once() {
     for pair in \
         "$EXP18_DIR:exp18_scale_25hz_cpc" \
         "$EXP19_DIR:exp19_universal" \
-        "$EXP20_DIR:exp20_universal_64d"
+        "$EXP20_DIR:exp20_universal_64d" \
+        "$EXP21_DIR:exp21_combo_64d"
     do
         local src="${pair%%:*}"
         local dst="${pair##*:}"

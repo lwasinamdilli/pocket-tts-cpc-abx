@@ -76,12 +76,13 @@ def main():
             "exp17-rate-25hz",
             "exp19-universal",
             "exp20-universal-64d",
+            "exp21-combo-64d",
         ],
         help=(
-            "3run..exp19-universal: previous grids. "
-            "exp20-universal-64d: Audit-driven controlled 64-D universal audio ablation "
-            "(20A speech-only 64D ctrl, 20B joint 64D domain-conditional aug, "
-            "20C joint 64D additive causal-GRU mid-CPC, 20D 3-domain Speech+Music+Env 64D)."
+            "3run..exp20-universal-64d: previous grids. "
+            "exp21-combo-64d: Controlled 10k combination of 20B (domain_aware VTLP 0.88-1.14) + "
+            "20C (AdditiveGRUMidCPCLoss), plus independent seed=137, param-matched single-frame MLP "
+            "isolation ablation, and mid_weight=0.15 sensitivity."
         ),
     )
     p.add_argument("--kmeans-path", type=str, default="/dev/shm/abx_data/cmvn_mfcc_kmeans100.pt")
@@ -127,7 +128,107 @@ def main():
         )
 
     # 3. Build job list: 2 per GPU across GPU 0 and GPU 1
-    if args.grid == "exp20-universal-64d":
+    if args.grid == "exp21-combo-64d":
+        common_21 = [
+            "--mode",
+            "riviere_mel_v2_addmid",
+            "--frame-rate",
+            "25.0",
+            "--downsample-kernel",
+            "16",
+            "--latent-dim",
+            "64",
+            "--context",
+            "250",
+            "--crop-sec",
+            "4.0",
+            "--music-ratio",
+            "0.5",
+            "--env-ratio",
+            "0.0",
+            "--lambda-cpc50",
+            "2.5",
+            "--aux-hidden",
+            "256",
+            "--aux-lr-mult",
+            "2.0",
+            "--cpc-offsets",
+            "2,3,4,5",
+            "--freq-mask-max",
+            "4",
+            "--no-noise-gamma",
+            "--cpc-neg-mode",
+            "same",
+            "--vtlp-views",
+            "1",
+            "--cpc-ctr-weight",
+            "0.30",
+            "--cpc-fut-weight",
+            "0.70",
+            "--cpc-start-step",
+            "200",
+            "--cpc-ramp-end",
+            "1000",
+            "--cpc-aug-mode",
+            "domain_aware",
+            "--vtlp-min",
+            "0.88",
+            "--vtlp-max",
+            "1.14",
+            "--eval-music",
+            "--eval-env",
+        ]
+        jobs = [
+            {
+                "name": "exp21a_combo_s42",
+                "gpu": 0,
+                "extra": [
+                    "--mid-ctx-type",
+                    "gru",
+                    "--mid-weight",
+                    "0.25",
+                    *common_21,
+                ],
+            },
+            {
+                "name": "exp21b_combo_s137",
+                "gpu": 0,
+                "extra": [
+                    "--seed",
+                    "137",
+                    "--init-checkpoint",
+                    "",
+                    "--mid-ctx-type",
+                    "gru",
+                    "--mid-weight",
+                    "0.25",
+                    *common_21,
+                ],
+            },
+            {
+                "name": "exp21c_combo_nogru_mlp",
+                "gpu": 1,
+                "extra": [
+                    "--mid-ctx-type",
+                    "mlp",
+                    "--mid-weight",
+                    "0.25",
+                    *common_21,
+                ],
+            },
+            {
+                "name": "exp21d_combo_mid015",
+                "gpu": 1,
+                "extra": [
+                    "--mid-ctx-type",
+                    "gru",
+                    "--mid-weight",
+                    "0.15",
+                    *common_21,
+                ],
+            },
+        ]
+    elif args.grid == "exp20-universal-64d":
         common_20 = [
             "--frame-rate",
             "25.0",

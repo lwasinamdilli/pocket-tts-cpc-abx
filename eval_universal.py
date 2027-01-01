@@ -292,7 +292,8 @@ def evaluate_music_suite(
 
     mels, sisnrs, scs = [], [], []
     audio_samples = []
-    sample_idxs = set(np.linspace(0, max(0, len(clips) - 1), min(return_audio_samples, len(clips)), dtype=int).tolist()) if return_audio_samples > 0 else set()
+    sample_idxs = set(np.linspace(0, max(0, min(60, len(clips)) - 1), min(return_audio_samples, len(clips)), dtype=int).tolist()) if return_audio_samples > 0 else set()
+    win = torch.hann_window(1024, device=device)
 
     for idx, (uid, wav_np) in enumerate(clips):
         wav = torch.from_numpy(wav_np)[None, None].to(device)
@@ -304,7 +305,6 @@ def evaluate_music_suite(
         m_loss = float(mel_fn(wav, x_hat).item())
         snr = compute_si_snr(wav_np, x_hat_np)
         # Spectral convergence at 1024-pt STFT
-        win = torch.hann_window(1024, device=device)
         s_ref = torch.stft(wav.squeeze(1), 1024, 256, 1024, window=win, return_complex=True).abs()
         s_hat = torch.stft(x_hat.squeeze(1), 1024, 256, 1024, window=win, return_complex=True).abs()
         sc = float((torch.norm(s_ref - s_hat) / torch.norm(s_ref).clamp_min(1e-6)).item())
@@ -326,10 +326,15 @@ def evaluate_music_suite(
     chord_abx = evaluate_chord_quality_abx(model, device)
     rhythm_abx = evaluate_rhythm_abx(model, device)
 
+    # First-60 metrics keep 100% parity with Exp 19/20 logs; full-set metrics cover all disjoint tracks (442)
+    k60 = min(60, len(mels))
     results = {
-        "music_mel_loss": round(float(np.mean(mels)), 4) if mels else float("nan"),
-        "music_si_snr": round(float(np.mean(sisnrs)), 3) if sisnrs else float("nan"),
-        "music_stft_sc": round(float(np.mean(scs)), 4) if scs else float("nan"),
+        "music_mel_loss": round(float(np.mean(mels[:k60])), 4) if mels else float("nan"),
+        "music_si_snr": round(float(np.mean(sisnrs[:k60])), 3) if sisnrs else float("nan"),
+        "music_stft_sc": round(float(np.mean(scs[:k60])), 4) if scs else float("nan"),
+        "music_all_mel_loss": round(float(np.mean(mels)), 4) if mels else float("nan"),
+        "music_all_si_snr": round(float(np.mean(sisnrs)), 3) if sisnrs else float("nan"),
+        "music_all_stft_sc": round(float(np.mean(scs)), 4) if scs else float("nan"),
         "n_music_clips": len(mels),
         **pitch_timbre,
         **chord_abx,
@@ -396,10 +401,11 @@ def evaluate_env_suite(
             pair_errs.append(float(np.mean(errs)))
     env_class_abx = float(np.mean(pair_errs) * 100.0)
 
-    # Reconstruction fidelity on 100 balanced clips (2 per class across all 50 classes)
+    # Reconstruction fidelity on balanced clips across all 50 classes (up to all 400 clips = 8/class)
+    per_cls = max(1, (n_recon_clips + len(classes) - 1) // max(1, len(classes)))
     recon_idxs = []
     for c in classes:
-        recon_idxs.extend(by_cls[c][:2])
+        recon_idxs.extend(by_cls[c][:per_cls])
     recon_idxs = recon_idxs[:n_recon_clips]
     sample_set = set(recon_idxs[:: max(1, len(recon_idxs) // max(1, return_audio_samples))][:return_audio_samples]) if return_audio_samples > 0 else set()
 
