@@ -2623,9 +2623,11 @@ class RiviereMelV2CPCLoss(nn.Module):
             nn.init.zeros_(h.weight)
         self.last_metrics: dict[str, float] = {}
 
-    def forward(self, mu: torch.Tensor, wav_24k: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, mu: torch.Tensor, wav_24k: torch.Tensor, domain_ids: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """DDP-safe forward returning only the scalar loss tensor (metrics cached in self.last_metrics)."""
-        loss, metrics = self.forward_with_metrics(mu, wav_24k)
+        loss, metrics = self.forward_with_metrics(mu, wav_24k, domain_ids=domain_ids)
         self.last_metrics = metrics
         return loss
 

@@ -496,7 +496,17 @@ Following the Exp 20 audit's recommendation, Exp 21 tested the patched combinati
    - **Pitch, Timbre & Zero-Shot Env:** best `domaug` pitch (`6.2% / 1.4%`), **`0.1%` Timbre**, and best all-400 ESC-50 combo recon (`Mel 0.372 / SNR -12.49 dB`).
    - **Why it works:** Removing the GRU's hidden state prevents the auxiliary head from caching past context outside `mu_t`, forcing the encoder's own causal Transformer (`ctx=250`) to pack `160–480 ms` predictive structure directly into `mu_t` — simpler, faster, and DDP-ready!
 2. **Rock-solid seed & hyperparameter stability:** All 4 `domain_aware + mid-CPC` runs landed tightly at **`12.65%–12.80%` within / `16.04%–16.23%` across** and **`0.0%–0.1%` Timbre** (including completely fresh independent seed `21B`), while `mid_weight=0.25` outperformed `0.15` (`21D`) on music/speech SI-SNR (`+0.25–0.37 dB`).
-3. **Clear scaling recipe locked:** **`25 Hz × 64-D` + `domain_aware` (`0.88–1.14` speech VTLP / `pitch_safe` music) + `AdditiveMidCPCLoss (MLP, mid_weight=0.25)`** is now verified on matched 10k scale and ready for either a listening check or 2× A100 DDP scaling!
+3. **Clear scaling recipe locked:** **`25 Hz × 64-D` + `domain_aware` (`0.88–1.14` speech VTLP / `pitch_safe` music) + `AdditiveMidCPCLoss (MLP, mid_weight=0.25)`** is now verified on matched 10k scale and scaled to 2× A100 DDP in Exp 22!
+
+---
+
+### Experiment 22 (Running — 100,000 Steps, 2× A100 DDP) — Scaled Universal `25 Hz × 64-D` Speech + Music Tokenizer
+
+Scaling the Exp 21 winner (`21C`: **`25.0 Hz`, `K=16, S=8`, `latent_dim=64`, `ctx=250`, `domain_aware` VTLP `[0.88, 1.14]` on speech / `pitch_safe` on music, `AdditiveMidCPCLoss (MLP, mid_weight=0.25)`, `λ=2.5`**) to **`100,000` steps × `global_bs=64`** (`16 × 2 × 2`, `7,111` total audio-hours seen = `3,556h` Speech + `3,556h` Music; W&B: [`d1t6kw1o`](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/d1t6kw1o); R2 auto-backup: `tts-v3-model-artifacts/AWA-CODEC/exp22_scale_universal_64d/`):
+- **Streaming Data (strict `<= 4.5 GB` rolling pool, zero eval leakage):**
+  - `50% Speech`: `45%` MLS-Eng (`1,416` shards, `~44,000h`) + `35%` LibriSpeech-960h (`126` shards) + `20%` native 24 kHz LibriTTS-R (`183` shards).
+  - `50% Music`: all **`171` shards (`~875h`, `105,024` tracks) of `benjamin-paine/free-music-archive-large`**, filtering out every artist & title present in the held-out FMA validation shard (`val_exclude_meta.json`) at read time.
+- **Full Universal Eval Suite every `5,000` steps (+ `2,000` early check, EMA milestones at `20k/40k/60k/80k/100k`):** LibriSpeech `dev-clean` Speech ABX/STOI/SpkSim/Mel/SI-SNR + all **442** strictly artist-disjoint FMA tracks + Pitch/Timbre/Chord/Rhythm + all **400** zero-shot ESC-50 Fold-5 environmental clips + W&B audio samples across all 3 domains.
 
 ---
 

@@ -304,7 +304,19 @@ def load_heldout_music_clips(
                 train_artists.update(str(a.as_py() or "") for a in atbl["artist"])
             except Exception:
                 pass
-        train_artists.discard("")
+    if not train_artists:
+        for cand in (
+            Path(val_dir).parent / "train_artists_fma_small.json",
+            (Path(exclude_train_artists_dir).parent / "train_artists_fma_small.json")
+            if exclude_train_artists_dir is not None
+            else Path("/nonexistent"),
+        ):
+            if cand.exists():
+                import json
+
+                train_artists.update(json.loads(cand.read_text()))
+                break
+    train_artists.discard("")
 
     crop_samples = int(round(clip_sec * sample_rate))
     clips: list[tuple[str, np.ndarray]] = []
