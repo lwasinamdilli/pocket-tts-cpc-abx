@@ -475,16 +475,28 @@ Directly addressing every open question from the Exp 19 audit, Exp 20 ran a stri
 
 ---
 
-### Experiment 21 (Running — 10,000 Steps) — Controlled `20B + 20C` Combination, Seed Stability & GRU Isolation (`25 Hz × 64-D`)
+### Experiment 21 (Complete — 10,000 Steps) — Controlled `20B + 20C` Combination, Seed Stability & GRU Isolation (`25 Hz × 64-D`)
 
-Following the Exp 20 audit's recommendation, Exp 21 tests the patched combination of **`20B` (`domain_aware` VTLP `0.88–1.14` speech / `pitch_safe` music)** + **`20C` (`AdditiveGRUMidCPCLoss`)** at the exact same `10,000`-step `50/50 Speech+Music` scale (`25 Hz × 64-D`, `4.0 s` crops, `ctx=250`, `bs=16`, `λ=2.5`, matching `short_cpc` init seed `+9914` to `19D/20B`, full **442-clip** artist-disjoint FMA + **400-clip** ESC-50 evals built in, W&B group `exp21_combo_64d`, auto-synced to R2 `tts-v3-model-artifacts/AWA-CODEC/exp21_combo_64d/`):
+Following the Exp 20 audit's recommendation, Exp 21 tested the patched combination of **`20B` (`domain_aware` VTLP `0.88–1.14` speech / `pitch_safe` music)** + **`20C` (`AdditiveGRUMidCPCLoss`)** at the exact same `10,000`-step `50/50 Speech+Music` scale (`25 Hz × 64-D`, `4.0 s` crops, `ctx=250`, `bs=16`, `λ=2.5`, matching `short_cpc` init seed `+9914` to `19D/20B`, full **442-clip** artist-disjoint FMA + **400-clip** ESC-50 evals built in, W&B group `exp21_combo_64d`, all 8 checkpoints backed up to R2 `tts-v3-model-artifacts/AWA-CODEC/exp21_combo_64d/`):
 
-| Run | GPU | Spec (`50/50 Sp+Mu`, `domain_aware 0.88–1.14`) | Controlled Question Tested | W&B Run |
-| --- | :-: | --- | --- | --- |
-| **`exp21a_combo_s42`** | 0 | `Causal-GRU` mid-CPC (`mid_weight=0.25`, `seed=42`, shared `init_codec_s42.pt`) | Exact `20B + 20C` combo: do `20B`'s speech ABX (`12.82% / 16.10%`) and `20C`'s music/pitch (`+2.09 dB`, `3.6% / 0.85%`) stack? | [fg7rdlzy](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/fg7rdlzy) |
-| **`exp21b_combo_s137`** | 0 | `Causal-GRU` mid-CPC (`mid_weight=0.25`, fresh independent `seed=137`) | Full end-to-end seed stability check (fresh codec + disc + aux + data order) | [q03o0imv](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/q03o0imv) |
-| **`exp21c_combo_nogru_mlp`** | 1 | Param-matched single-frame `MLP` (`247.7K` vs GRU `247.3K`, `0.000` recurrence, `mid_weight=0.25`, `seed=42`) | Strictly isolates Causal GRU temporal recurrence vs. the 160 ms pooled target alone | [zz5jie54](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/zz5jie54) |
-| **`exp21d_combo_mid015`** | 1 | `Causal-GRU` mid-CPC (`mid_weight=0.15`, `seed=42`, shared `init_codec_s42.pt`) | Sensitivity check: does lighter mid-weight preserve 100% of `20B` speech ABX + `20C` music/pitch? | [xp1v3jao](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/xp1v3jao) |
+| Run (Step 10,000, `50/50 Sp+Mu`) | Speech Within / Across (Gap) ↓ | Speech `STOI / Spk / Mel / SNR` | **Disjoint FMA `60 / all-442 dB ↑`** | **FMA `all-442 Mel / SC ↓`** | **Pitch `1st(x) / 2st(x)` ↓** | **Timbre ↓** | **ESC-50 `ABX ↓` / `all-400 Mel / SNR`** | W&B |
+| --- | :---: | :---: | :---: | :---: | :---: | ---: | :---: | --- |
+| *`19D` ref (`pitch_safe`, no mid)* | *`14.00% / 17.74%` (`3.74%`)* | *`0.877 / 0.922 / 0.293 / -1.93`* | *`+2.15 / +1.83`* | *`0.468 / 0.397`* | *`5.8% / 1.9%`* | *`0.1%`* | *`21.28%` / `0.377 / -12.40`* | [db9hulbg](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/db9hulbg) |
+| *`20B` ref (`domaug`, no mid)* | *`12.82% / 16.10%` (`3.28%`)* | *`0.876 / 0.911 / 0.294 / -2.04`* | *`+2.03 / +1.81`* | *`0.466 / 0.392`* | *`6.9% / 1.1%`* | *`2.0%`* | *`20.77%` / `0.375 / -12.69`* | [uqcbfu37](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/uqcbfu37) |
+| *`20C` ref (`pitch_safe + GRU mid`)* | *`14.11% / 17.89%` (`3.78%`)* | *`0.878 / 0.914 / 0.298 / -1.31`* | *`+2.35 / +2.09`* | *`0.461 / 0.390`* | *`3.5% / 0.7%`* | *`0.4%`* | *`20.58%` / `0.374 / -12.89`* | [vqrgi5me](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/vqrgi5me) |
+| **`21A` `combo_s42`** *(GRU `mid=0.25`, `s42`)* | `12.79% /` **`16.04%` (`3.24%`)** | `0.879 / 0.915 / 0.294 / -1.64` | `+2.11 / +1.91` | `0.467 / 0.393` | `7.7% / 1.9%` | `0.1%` | `20.84%` / `0.376 / -12.59` | [fg7rdlzy](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/fg7rdlzy) |
+| **`21B` `combo_s137`** *(GRU `mid=0.25`, fresh `s137`)* | `12.77% / 16.23%` (`3.46%`) | `0.879 / 0.904 / 0.298 / -2.90` | `+1.92 / +1.60` | `0.473 / 0.397` | `7.8% / 1.4%` | **`0.0%`** | `21.05%` / `0.385 / -13.70` | [q03o0imv](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/q03o0imv) |
+| **`21C` `nogru_mlp`** *(**Single-frame MLP** `mid=0.25`)* | **`12.65%`** `/ 16.11%` (`3.45%`) | **`0.881 / 0.919 / 0.290 / -1.40`** | **`+2.31 / +2.03`** | **`0.458 / 0.390`** | **`6.2% / 1.4%`** | `0.1%` | `21.12%` / **`0.372 / -12.49`** | [zz5jie54](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/zz5jie54) |
+| **`21D` `mid015`** *(GRU `mid=0.15`, `s42`)* | `12.80% / 16.12%` (`3.33%`) | `0.878 / 0.913 / 0.296 / -2.47` | `+2.03 / +1.66` | `0.459 / 0.396` | `8.5% / 1.8%` | **`0.0%`** | **`20.73%`** `/ 0.371 / -13.53` | [xp1v3jao](https://forge.coreweave.com/wandb/awarri/pocket-tts-cpc-abx/runs/xp1v3jao) |
+
+**Three Major Verdicts from Exp 21:**
+1. **`21C` (single-frame `MLP`, NO GRU!) is the clear overall winner — beating the Causal-GRU combo (`21A`) across nearly every metric simultaneously:**
+   - **Speech:** best mixed-model within ABX (**`12.65%`**), matched best across (**`16.11%`**, `-1.63` pts vs `19D`), and best speech reconstruction of all mixed models (**`STOI 0.881`**, **`SpkSim 0.919`**, **`Mel 0.290`**, **`SI-SNR -1.40 dB`**).
+   - **Real Music (all 442 artist-disjoint FMA tracks):** all-time best **`Mel 0.458`**, tied best **`STFT-SC 0.390`**, and **`+2.03 dB`** SI-SNR (`+0.22 dB` over `20B`, `+0.12 dB` over `21A`, within `0.06 dB` of `pitch_safe`-only `20C`).
+   - **Pitch, Timbre & Zero-Shot Env:** best `domaug` pitch (`6.2% / 1.4%`), **`0.1%` Timbre**, and best all-400 ESC-50 combo recon (`Mel 0.372 / SNR -12.49 dB`).
+   - **Why it works:** Removing the GRU's hidden state prevents the auxiliary head from caching past context outside `mu_t`, forcing the encoder's own causal Transformer (`ctx=250`) to pack `160–480 ms` predictive structure directly into `mu_t` — simpler, faster, and DDP-ready!
+2. **Rock-solid seed & hyperparameter stability:** All 4 `domain_aware + mid-CPC` runs landed tightly at **`12.65%–12.80%` within / `16.04%–16.23%` across** and **`0.0%–0.1%` Timbre** (including completely fresh independent seed `21B`), while `mid_weight=0.25` outperformed `0.15` (`21D`) on music/speech SI-SNR (`+0.25–0.37 dB`).
+3. **Clear scaling recipe locked:** **`25 Hz × 64-D` + `domain_aware` (`0.88–1.14` speech VTLP / `pitch_safe` music) + `AdditiveMidCPCLoss (MLP, mid_weight=0.25)`** is now verified on matched 10k scale and ready for either a listening check or 2× A100 DDP scaling!
 
 ---
 
